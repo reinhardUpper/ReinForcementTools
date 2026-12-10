@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>BrushContextFilter.Plugin</AssemblyName>
+    <RootNamespace>ContextFilter.Plugin</RootNamespace>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>$(OutputRoot)$(RevitVersion)\$(Configuration)\</OutputPath>
+    <RevitApiPath Condition="'$(RevitApiPath)' == '' And Exists('$(RevitInstallDir)RevitAPI.dll')">$(RevitInstallDir)RevitAPI.dll</RevitApiPath>
+    <RevitApiUiPath Condition="'$(RevitApiUiPath)' == '' And Exists('$(RevitInstallDir)RevitAPIUI.dll')">$(RevitInstallDir)RevitAPIUI.dll</RevitApiUiPath>
+    <RevitApiPath Condition="'$(RevitVersion)' == '2019' And '$(RevitApiPath)' == ''">$(USERPROFILE)\.nuget\packages\revit.revitapi.x64\2019.0.0\lib\net45\RevitAPI.dll</RevitApiPath>
+    <RevitApiUiPath Condition="'$(RevitVersion)' == '2019' And '$(RevitApiUiPath)' == ''">$(USERPROFILE)\.nuget\packages\revit.revitapiui.x64\2019.0.0\lib\net45\RevitAPIUI.dll</RevitApiUiPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ContextFilter.Core\ContextFilter.Core.csproj" />
+    <ProjectReference Include="..\ContextFilter.UI\ContextFilter.UI.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="RevitAPI">
+      <HintPath>$(RevitApiPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="RevitAPIUI">
+      <HintPath>$(RevitApiUiPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

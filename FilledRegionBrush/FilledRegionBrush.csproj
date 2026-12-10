@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{1B2FC48D-312B-412D-B1B8-7DFB9AE88FF9}</ProjectGuid>
+    <OutputType>Library</OutputType>
+    <RootNamespace>FilledRegionBrush</RootNamespace>
+    <AssemblyName>FilledRegionBrush</AssemblyName>
+    <RevitVersion Condition="'$(RevitVersion)' == ''">2019</RevitVersion>
+    <TargetFrameworkVersion Condition="'$(RevitVersion)' == '2019'">v4.7</TargetFrameworkVersion>
+    <TargetFrameworkVersion Condition="'$(RevitVersion)' == '2021'">v4.8</TargetFrameworkVersion>
+    <RevitBuildFolder Condition="'$(RevitVersion)' == '2021'">2021\</RevitBuildFolder>
+    <IntermediateOutputPath Condition="'$(RevitVersion)' == '2021'">obj\2021\$(Configuration)\</IntermediateOutputPath>
+    <PlatformTarget>x64</PlatformTarget>
+    <RevitApiPath Condition="'$(RevitApiPath)' == '' And '$(RevitApiDir)' != ''">$(RevitApiDir)\RevitAPI.dll</RevitApiPath>
+    <RevitApiUiPath Condition="'$(RevitApiUiPath)' == '' And '$(RevitApiDir)' != ''">$(RevitApiDir)\RevitAPIUI.dll</RevitApiUiPath>
+    <RevitApiPath Condition="'$(RevitApiPath)' == '' And Exists('C:\Program Files\Autodesk\Revit $(RevitVersion)\RevitAPI.dll')">C:\Program Files\Autodesk\Revit $(RevitVersion)\RevitAPI.dll</RevitApiPath>
+    <RevitApiUiPath Condition="'$(RevitApiUiPath)' == '' And Exists('C:\Program Files\Autodesk\Revit $(RevitVersion)\RevitAPIUI.dll')">C:\Program Files\Autodesk\Revit $(RevitVersion)\RevitAPIUI.dll</RevitApiUiPath>
+    <RevitApiPath Condition="'$(RevitVersion)' == '2019' And '$(RevitApiPath)' == ''">$(USERPROFILE)\.nuget\packages\revit.revitapi.x64\2019.0.0\lib\net45\RevitAPI.dll</RevitApiPath>
+    <RevitApiUiPath Condition="'$(RevitVersion)' == '2019' And '$(RevitApiUiPath)' == ''">$(USERPROFILE)\.nuget\packages\revit.revitapiui.x64\2019.0.0\lib\net45\RevitAPIUI.dll</RevitApiUiPath>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\$(RevitBuildFolder)Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\$(RevitBuildFolder)Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="RevitAPI">
+      <HintPath>$(RevitApiPath)</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="RevitAPIUI">
+      <HintPath>$(RevitApiUiPath)</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="WindowsBase" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="BrushApplication.cs" />
+    <Compile Include="FilledRegionGridBrushCommand.cs" />
+    <Compile Include="Mosaic\AverageMosaicCommand.cs" />
+    <Compile Include="Mosaic\MosaicLineAnalysis.cs" />
+    <Compile Include="Mosaic\MosaicLineEditor.cs" />
+    <Compile Include="Mosaic\MosaicPalette.cs" />
+    <Compile Include="Mosaic\MosaicSource.cs" />
+    <EmbeddedResource Include="Resources\Brush16.png">
+      <LogicalName>FilledRegionBrush.Resources.Brush16.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Brush32.png">
+      <LogicalName>FilledRegionBrush.Resources.Brush32.png</LogicalName>
+    </EmbeddedResource>
+    <None Include="FilledRegionBrush.addin" />
+    <None Include="README.md" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

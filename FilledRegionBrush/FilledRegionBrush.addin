@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>FilledRegionBrush</Name>
+    <Assembly>bin\Debug\FilledRegionBrush.dll</Assembly>
+    <AddInId>66F91151-86A7-4EA7-8537-8724A6EA580D</AddInId>
+    <FullClassName>FilledRegionBrush.BrushApplication</FullClassName>
+    <VendorId>PG</VendorId>
+    <VendorDescription>Инструмент рисования штриховки квадратами</VendorDescription>
+  </AddIn>
+</RevitAddIns>

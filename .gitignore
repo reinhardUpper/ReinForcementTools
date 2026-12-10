@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/dist/
+**/artifacts/
+.vs/
+*.dxf
+*.dwg
+*.bak
+*.rvt
+*.rfa
