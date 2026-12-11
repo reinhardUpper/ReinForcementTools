@@ -1759,8 +1759,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 z.DxfSelection != null && input.Component.Contains(z.DxfSelection.Seed));
             if (painted.Count == 0 && !includesHigher)
             {
-                if (input.Cells.Count > 0) Status("В области нет центров клеток выбранной сетки кисти.");
-                else if (input.BelowThresholdRuns > 0) Status("Среднее по четырём не достигло порога слоя " + style.Number + ".");
+                if (input.BelowThresholdRuns > 0) Status("Среднее по четырём не достигло порога слоя " + style.Number + ".");
                 else Status("Не нашлось ряда из четырёх ячеек с известными значениями.");
                 return;
             }
@@ -2042,7 +2041,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 // Drafts still matching their DXF calculation can be simplified directly on its 300 mm grid.
                 bool useDxf = source != null && zone.Cells.SetEquals(MosaicFillGrid.ToBrushCells(source, stepX, stepY));
                 var simplified = OrthogonalContourSimplification.Simplify(useDxf ? source.Cells : zone.Cells);
-                projected.Cells = useDxf ? MosaicFillGrid.ProjectCells(simplified, stepX, stepY) : simplified;
+                projected.Cells = useDxf ? MosaicFillGrid.ProjectSimplifiedCells(source, simplified, stepX, stepY) : simplified;
             }
             foreach (var upper in upperLayers)
                 projected.Cells.UnionWith(upper.Cells);

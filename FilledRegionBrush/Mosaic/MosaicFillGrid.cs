@@ -9,7 +9,9 @@ namespace FilledRegionBrush.Mosaic
     {
         public const double CellSize = 300.0 / 304.8;
         public const int MaxBrushCells = 250000;
+        private const int AverageCellCount = 4;
         private const double GridTolerance = 1.0 / 304.8;
+        private const double ProjectionTolerance = 1e-8; // In brush-cell units.
         private static readonly Point[] Neighbors = { new Point(-1, 0), new Point(1, 0), new Point(0, -1), new Point(0, 1) };
         private readonly Dictionary<Point, Cell> cells;
         private readonly IReadOnlyList<MosaicPalette.Band> bands;
@@ -98,7 +100,7 @@ namespace FilledRegionBrush.Mosaic
 
         private FillSelection SelectComponent(Point address, MosaicPalette.Band band, bool vertical)
         {
-            var result = new FillSelection { Found = true, ClickedBand = band, Seed = address };
+            var result = new FillSelection { Found = true, ClickedBand = band, Seed = address, Vertical = vertical };
             var component = result.Component;
             component.Add(address);
             var queue = new Queue<Point>();
@@ -115,88 +117,152 @@ namespace FilledRegionBrush.Mosaic
                 }
             }
 
-            foreach (var row in component.GroupBy(p => vertical ? p.Y : p.X))
+            foreach (var run in ReadRuns(component, vertical))
+            {
+                if (run.Last - run.First + 1 >= AverageCellCount) AddRun(result, run);
+                else AverageRun(result, run);
+            }
+            return result;
+        }
+
+        private static IEnumerable<FillRun> ReadRuns(IEnumerable<Point> source, bool vertical)
+        {
+            foreach (var row in source.GroupBy(p => vertical ? p.Y : p.X))
             {
                 var columns = row.Select(p => vertical ? p.X : p.Y).OrderBy(x => x).ToArray();
                 int start = 0;
                 for (int i = 1; i <= columns.Length; i++)
                 {
                     if (i != columns.Length && columns[i] == columns[i - 1] + 1) continue;
-                    int first = columns[start], last = columns[i - 1];
-                    if (i - start >= 4) AddRun(result, row.Key, first, last, vertical);
-                    else AverageRun(result, row.Key, first, last, vertical);
+                    yield return new FillRun(row.Key, columns[start], columns[i - 1]);
                     start = i;
                 }
             }
-            return result;
         }
 
-        private void AverageRun(FillSelection result, int row, int first, int last, bool vertical)
+        private void AverageRun(FillSelection result, FillRun run)
         {
             int bestStart = 0;
             decimal? bestSum = null;
-            for (int start = last - 3; start <= first; start++)
+            double center = (run.First + run.Last + 1.0) / 2;
+            for (int start = run.Last - AverageCellCount + 1; start <= run.First; start++)
             {
                 decimal sum = 0;
                 bool complete = true;
-                for (int col = start; col < start + 4; col++)
+                for (int col = start; col < start + AverageCellCount; col++)
                 {
                     Cell item;
-                    if (!cells.TryGetValue(Address(row, col, vertical), out item) || !item.Intensity.HasValue)
+                    if (!cells.TryGetValue(Address(run.Row, col, result.Vertical), out item) || !item.Intensity.HasValue)
                     { complete = false; break; }
                     sum += item.Intensity.Value;
                 }
                 if (!complete) continue;
-                double imbalance = Math.Abs(2.0 * start + 3 - first - last);
                 if (!bestSum.HasValue || sum > bestSum.Value ||
-                    (sum == bestSum.Value && imbalance < Math.Abs(2.0 * bestStart + 3 - first - last)))
+                    (sum == bestSum.Value && Math.Abs(start + AverageCellCount / 2.0 - center) <
+                        Math.Abs(bestStart + AverageCellCount / 2.0 - center)))
                 { bestSum = sum; bestStart = start; }
             }
 
             if (!bestSum.HasValue) { result.IncompleteRuns++; return; }
-            if (bestSum.Value / 4 < result.ClickedBand.From) { result.BelowThresholdRuns++; return; }
-            AddRun(result, row, bestStart, bestStart + 3, vertical);
+            if (bestSum.Value / AverageCellCount < result.ClickedBand.From) { result.BelowThresholdRuns++; return; }
+            // Use the sampling window to position the hatch but keep the qualifying cells as its footprint.
+            AddRun(result, new FillRun(run.Row, run.First, run.Last, bestStart + AverageCellCount / 2.0));
         }
 
         private static Point Address(int row, int column, bool vertical)
         { return vertical ? new Point(column, row) : new Point(row, column); }
 
-        private static void AddRun(FillSelection result, int row, int first, int last, bool vertical)
+        private static void AddRun(FillSelection result, FillRun run)
         {
-            for (int i = first; i <= last; i++)
-                result.Cells.Add(Address(row, i, vertical));
+            result.Runs.Add(run);
+            for (int i = run.First; i <= run.Last; i++)
+                result.Cells.Add(Address(run.Row, i, result.Vertical));
         }
 
         public static HashSet<Point> ToBrushCells(FillSelection selected, double stepX, double stepY)
-        { return ProjectCells(selected.Cells, stepX, stepY); }
+        { return ProjectRuns(selected.Runs, selected.Vertical, stepX, stepY); }
 
         public static HashSet<Point> ProjectCells(IEnumerable<Point> source, double stepX, double stepY)
+        { return ProjectRuns(ReadRuns(source, true), true, stepX, stepY); }
+
+        public static HashSet<Point> ProjectSimplifiedCells(FillSelection selected, HashSet<Point> contour, double stepX, double stepY)
+        {
+            var byRow = selected.Runs.ToLookup(run => run.Row);
+            var runs = new List<FillRun>();
+            foreach (var row in ReadRuns(contour, selected.Vertical).GroupBy(run => run.Row))
+            {
+                var originals = byRow[row.Key].ToArray();
+                int i = 0;
+                foreach (var run in row)
+                {
+                    while (i < originals.Length && originals[i].Last < run.First) i++;
+                    bool matchesShortRun = i < originals.Length && originals[i].First <= run.Last &&
+                        originals[i].PreferredCenter.HasValue && (i + 1 == originals.Length || originals[i + 1].First > run.Last);
+                    if (!matchesShortRun)
+                    {
+                        runs.Add(run);
+                        continue;
+                    }
+                    var original = originals[i];
+                    if (run.First == original.First && run.Last == original.Last) runs.Add(original);
+                    else runs.Add(new FillRun(run.Row, Math.Max(run.First, original.First), Math.Min(run.Last, original.Last),
+                        (run.First + run.Last + 1.0) / 2));
+                }
+            }
+            return ProjectRuns(runs, selected.Vertical, stepX, stepY);
+        }
+
+        private static HashSet<Point> ProjectRuns(IEnumerable<FillRun> runs, bool vertical, double stepX, double stepY)
         {
             var result = new HashSet<Point>();
-            foreach (var item in source)
+            double crossStep = vertical ? stepX : stepY, alongStep = vertical ? stepY : stepX;
+            int minimumWidth = CoverageEnd(AverageCellCount, crossStep);
+            foreach (var run in runs)
             {
-                int left = CenterLimit(item.X, stepX), right = CenterLimit(item.X + 1, stepX);
-                int bottom = CenterLimit(item.Y, stepY), top = CenterLimit(item.Y + 1, stepY);
-                for (int x = left; x < right; x++) for (int y = bottom; y < top; y++)
+                int first = CoverageStart(run.First, crossStep), end = CoverageEnd(run.Last + 1, crossStep);
+                if (run.PreferredCenter.HasValue && end - first <= minimumWidth)
                 {
-                    result.Add(new Point(x, y));
+                    // Round the width once, then place it so the original qualifying cells are covered.
+                    double preferredStart = run.PreferredCenter.Value * CellSize / crossStep - minimumWidth / 2.0;
+                    int start = (int)Math.Floor(preferredStart + 0.5 + ProjectionTolerance);
+                    first = Math.Max(end - minimumWidth, Math.Min(first, start));
+                    end = first + minimumWidth;
+                }
+                int bottom = CoverageStart(run.Row, alongStep), top = CoverageEnd(run.Row + 1, alongStep);
+                for (int row = bottom; row < top; row++) for (int column = first; column < end; column++)
+                {
+                    result.Add(Address(row, column, vertical));
                     if (result.Count > MaxBrushCells) throw new InvalidOperationException("В области больше 250 000 клеток сетки кисти.");
                 }
             }
             return result;
         }
 
-        private static int CenterLimit(int sourceBoundary, double brushStep)
-        { return (int)Math.Ceiling(sourceBoundary * CellSize / brushStep - 0.5 - 1e-8); }
+        private static int CoverageStart(int sourceBoundary, double brushStep)
+        { return (int)Math.Floor(sourceBoundary * CellSize / brushStep + ProjectionTolerance); }
+
+        private static int CoverageEnd(int sourceBoundary, double brushStep)
+        { return (int)Math.Ceiling(sourceBoundary * CellSize / brushStep - ProjectionTolerance); }
+
+        internal struct FillRun
+        {
+            public readonly int Row, First, Last;
+            public readonly double? PreferredCenter;
+
+            public FillRun(int row, int first, int last, double? preferredCenter = null)
+            { Row = row; First = first; Last = last; PreferredCenter = preferredCenter; }
+        }
 
         internal sealed class FillSelection
         {
             public bool Found;
             public MosaicPalette.Band ClickedBand;
             public Point Seed;
+            public bool Vertical;
             public int IncompleteRuns, BelowThresholdRuns;
             public readonly HashSet<Point> Component = new HashSet<Point>();
             public readonly HashSet<Point> Cells = new HashSet<Point>();
+            public readonly List<FillRun> Runs = new List<FillRun>();
         }
 
         private sealed class ProjectedFace

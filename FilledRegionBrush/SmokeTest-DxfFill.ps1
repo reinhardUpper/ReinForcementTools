@@ -80,9 +80,11 @@ try {
         @(0,11,17,13,15,14,18,9),
         @(0,0,9,19,9,9,0),
         @(5,15,25,35),
-        @(5,35,35,35,35,5)
+        @(5,35,35,35,35,5),
+        @(0,0,9,15,15,15,8),
+        @(0,0,8,15,16,9,0)
     )
-    $rowNumbers = @(0,3,6,9,12,15,18,19,22,25)
+    $rowNumbers = @(0,3,6,9,12,15,18,19,22,25,29,32)
     for ($row = 0; $row -lt $data.Count; $row++) {
         $y = 0.3 * $rowNumbers[$row]
         $upper = Number ($y + 0.3)
@@ -106,16 +108,18 @@ try {
         throw 'The saved-region overlap test must detect mosaic cells and ignore gaps and shared edges.'
     }
     'Mosaic overlap: existing zone detection, empty rows and edge-only contact passed.'
-    $single = Assert-Row $grid 0 3 2 4 2
-    $null = Assert-Row $grid 3 2 0 4 2
-    $null = Assert-Row $grid 6 1 1 4 2
+    $single = Assert-Row $grid 0 3 3 1 2
+    $null = Assert-Row $grid 3 2 2 2 2
+    $null = Assert-Row $grid 6 1 1 3 2
+    $three = Assert-Row $grid 29 3 3 3 2
+    $two = Assert-Row $grid 32 3 3 2 2
     $null = Assert-Row $grid 9 1 1 6 2
     $null = Assert-Row $grid 0 0 0 0 0
     $null = Assert-Row $grid 12 2 0 0 0
     $null = Assert-Row $grid 15 0 0 0 0
     $null = Assert-Row $grid 22 0 0 0 0
-    $yellow = Assert-Row $grid 22 1 0 4 2
-    $blue = Assert-Row $grid 22 2 0 4 3
+    $yellow = Assert-Row $grid 22 1 1 3 2
+    $blue = Assert-Row $grid 22 2 2 2 3
     $red = Assert-Row $grid 22 3 0 0 0
     $selectionType = $yellow.GetType()
     $yellowComponent = $selectionType.GetField('Component').GetValue($yellow)
@@ -130,23 +134,69 @@ try {
     $mixed = Read-Selection $grid (New-Point (3.5 * $step) (19.5 * $step)) $true
     $mixedCells = $mixed.GetType().GetField('Cells').GetValue($mixed)
     if (@($mixedCells | Where-Object { $_.Y -eq 18 }).Count -ne 6 -or
-        @($mixedCells | Where-Object { $_.Y -eq 19 }).Count -ne 4) {
+        @($mixedCells | Where-Object { $_.Y -eq 19 }).Count -ne 1) {
         throw 'A mixed-width connected zone did not process its rows independently.'
     }
-    $converted = $gridType.GetMethod('ToBrushCells').Invoke($null, @($single, [double](250.0/304.8), $step))
-    if ($converted.Count -ne 5) { throw "Expected 5 cells on the 250 mm grid, got $($converted.Count)." }
+    $brushStep = 250.0 / 304.8
+    $toBrushCells = $gridType.GetMethod('ToBrushCells')
+    $cellsField = $selectionType.GetField('Cells')
+    foreach ($selection in @($single, $two, $three)) {
+        $row = $seedField.GetValue($selection).Y
+        $converted = $toBrushCells.Invoke($null, @($selection, $brushStep, $step))
+        if ($converted.Count -ne 5 -or @($converted | Where-Object { $_.Y -ne $row }).Count -gt 0) {
+            throw "Short row $row must project to exactly five 250 mm brush cells."
+        }
+        foreach ($cell in $cellsField.GetValue($selection)) {
+            $first = [int][Math]::Floor($cell.X * 1.2 + 1e-8)
+            $last = [int][Math]::Ceiling(($cell.X + 1) * 1.2 - 1e-8) - 1
+            foreach ($x in $first..$last) {
+                if (-not $converted.Contains([Drawing.Point]::new($x,$row))) {
+                    throw "Projection left an original DXF cell partially uncovered in row $row."
+                }
+            }
+        }
+    }
+    $originalGrid = $toBrushCells.Invoke($null, @($three, $step, $step))
+    if ($originalGrid.Count -ne 4 -or -not $originalGrid.Contains([Drawing.Point]::new(2,29))) {
+        throw 'A short run with equal grid pitches must use the winning four-cell sampling window.'
+    }
+    $mixedProjection = $toBrushCells.Invoke($null, @($mixed, $brushStep, $step))
+    if (@($mixedProjection | Where-Object { $_.Y -eq 18 }).Count -ne 8 -or
+        @($mixedProjection | Where-Object { $_.Y -eq 19 }).Count -ne 5) {
+        throw 'Only the short row of a mixed-width zone should use the minimum width.'
+    }
+
+    $projectCells = $gridType.GetMethod('ProjectCells')
+    $row = [Collections.Generic.HashSet[Drawing.Point]]::new()
+    $column = [Collections.Generic.HashSet[Drawing.Point]]::new()
+    foreach ($i in 0..3) {
+        $null = $row.Add([Drawing.Point]::new($i,0))
+        $null = $column.Add([Drawing.Point]::new(0,$i))
+    }
+    $widened = $projectCells.Invoke($null, @($row, $brushStep, $step))
+    $lengthened = $projectCells.Invoke($null, @($column, $step, $brushStep))
+    if ($widened.Count -ne 5 -or -not $widened.Contains([Drawing.Point]::new(4,0)) -or
+        $lengthened.Count -ne 5 -or -not $lengthened.Contains([Drawing.Point]::new(0,4))) {
+        throw '1200 mm must cover five 250 mm cells in either direction.'
+    }
+
+    $onBoundary = [Collections.Generic.HashSet[Drawing.Point]]::new()
+    $null = $onBoundary.Add([Drawing.Point]::new(5,-1))
+    $covered = $projectCells.Invoke($null, @($onBoundary, $brushStep, $step))
+    if ($covered.Count -ne 2 -or -not $covered.Contains([Drawing.Point]::new(6,-1)) -or
+        -not $covered.Contains([Drawing.Point]::new(7,-1))) { throw 'A shared grid edge must not add a cell.' }
+    'DXF coverage: 1200 mm rounds to 1250 mm, both axes, partial edges and exact grid boundaries passed.'
 
     $rotated = Open-Grid $path $true
     $rotatedResult = Read-Selection $rotated (New-Point (100 - 0.5 * $step) (200 + 3.5 * $step)) $false
-    $rotatedCells = $rotatedResult.GetType().GetField('Cells').GetValue($rotatedResult)
-    if ($rotatedCells.Count -ne 4 -or @($rotatedCells | Select-Object -ExpandProperty X -Unique).Count -ne 1) {
+    $rotatedCells = $toBrushCells.Invoke($null, @($rotatedResult, $step, $brushStep))
+    if ($rotatedCells.Count -ne 5 -or @($rotatedCells | Select-Object -ExpandProperty X -Unique).Count -ne 1) {
         throw 'Horizontal anchorage did not extend across the rotated row.'
     }
     'Synthetic mosaic: nested bands, threshold equality, no band promotion, widths 1, 2, 3 and 6, background, missing cell, rotation and 250 mm grid passed.'
 
     $automatic = @($gridType.GetMethod('SelectAll').Invoke($grid, @($true)))
     $bandField = $selectionType.GetField('ClickedBand')
-    $cellsField = $selectionType.GetField('Cells')
     $numberField = $bandField.FieldType.GetField('Number')
     $isolated = @($automatic | Where-Object { $seedField.GetValue($_).Y -eq 25 })
     $numbers = @($isolated | ForEach-Object { $numberField.GetValue($bandField.GetValue($_)) })
@@ -156,6 +206,14 @@ try {
     $mixedBands = @($automatic | Where-Object { $seedField.GetValue($_).Y -eq 22 -and $cellsField.GetValue($_).Count -gt 0 } |
         ForEach-Object { $numberField.GetValue($bandField.GetValue($_)) })
     if (($mixedBands -join ',') -ne '3,2') { throw 'Automatic fill promoted the short row or skipped a passing layer.' }
+    foreach ($selection in @($two, $three)) {
+        $row = $seedField.GetValue($selection).Y
+        $autoRows = @($automatic | Where-Object { $seedField.GetValue($_).Y -eq $row })
+        if ($autoRows.Count -ne 1 -or -not $toBrushCells.Invoke($null, @($autoRows[0].PSObject.BaseObject, $brushStep, $step)).SetEquals(
+            $toBrushCells.Invoke($null, @($selection, $brushStep, $step)))) {
+            throw "Automatic and clicked short-row widths diverged for row $row."
+        }
+    }
     'Automatic fill: isolated highest-band component, cumulative layers and rejected short red run passed.'
 
     $simplify = $dll.GetType('FilledRegionBrush.Mosaic.OrthogonalContourSimplification', $true).GetMethod('Simplify')
@@ -195,6 +253,12 @@ try {
     if ($leveledOnBrushGrid.Count -ne 20) {
         throw 'Four 300 mm source cells must be simplified before projecting to the 250 mm brush grid.'
     }
+    $leveledShortRun = [Collections.Generic.HashSet[Drawing.Point]]::new($cellsField.GetValue($three))
+    $null = $leveledShortRun.Add([Drawing.Point]::new(2,29))
+    $leveledShortOnBrushGrid = $gridType.GetMethod('ProjectSimplifiedCells').Invoke($null, @($three, $leveledShortRun, $brushStep, $step))
+    if ($leveledShortOnBrushGrid.Count -ne 5 -or -not $leveledShortOnBrushGrid.Contains([Drawing.Point]::new(7,29))) {
+        throw 'Orthogonal simplification reintroduced excess width or clipped the original short row.'
+    }
     $opening = [Collections.Generic.HashSet[Drawing.Point]]::new()
     foreach ($x in 0..7) { foreach ($y in 0..9) {
         if ($x -lt 2 -or $x -gt 5 -or $y -lt 3 -or $y -gt 6) { $null = $opening.Add([Drawing.Point]::new($x,$y)) }
@@ -214,7 +278,12 @@ try {
         if (-not $selection.GetType().GetField('Found').GetValue($selection)) { throw 'Real DXF cell not found.' }
         $zones = @($gridType.GetMethod('SelectAll').Invoke($grid, @($false)) | Where-Object { $cellsField.GetValue($_).Count -gt 0 })
         if ($zones.Count -eq 0) { throw 'Automatic fill found no working zones in the real DXF.' }
-        "Real DXF: 300 mm geometry, rotated coordinates, source palette and $($zones.Count) calculated zones passed."
+        foreach ($zone in $zones) {
+            $required = $projectCells.Invoke($null, @($cellsField.GetValue($zone), $step, $brushStep))
+            $painted = $toBrushCells.Invoke($null, @($zone.PSObject.BaseObject, $step, $brushStep))
+            if (-not $required.IsSubsetOf($painted)) { throw 'Projection clipped qualifying cells of the real DXF.' }
+        }
+        "Real DXF: rotated coordinates, source palette and $($zones.Count) calculated zones with full 250 mm projection coverage passed."
     }
 }
 finally { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
