@@ -12,14 +12,21 @@ namespace FilledRegionBrush.Mosaic
         private readonly Band[] bands;
 
         private MosaicPalette(Band[] bands) { this.bands = bands; }
+        public IReadOnlyList<Band> Bands { get { return bands; } }
 
         public int? ColorFor(decimal value)
+        {
+            var band = BandFor(value);
+            return band == null ? (int?)null : band.Rgb;
+        }
+
+        public Band BandFor(decimal value)
         {
             for (int i = 0; i < bands.Length; i++)
             {
                 var band = bands[i];
                 if (value >= band.From && (value < band.To || (i == bands.Length - 1 && value == band.To)))
-                    return band.Rgb;
+                    return band;
             }
             return null;
         }
@@ -62,9 +69,9 @@ namespace FilledRegionBrush.Mosaic
                 }
             }
 
-            public MosaicPalette Build()
+            public MosaicPalette Build(bool includeHiddenLayer = false)
             {
-                if (hidden || marks.Count < 2 || swatches.Count == 0) return Empty;
+                if ((hidden && !includeHiddenLayer) || marks.Count < 2 || swatches.Count == 0) return Empty;
                 var ordered = marks.OrderBy(mark => mark.Value).ToArray();
                 var origin = ordered[0].Position;
                 var end = ordered[ordered.Length - 1].Position;
@@ -95,7 +102,7 @@ namespace FilledRegionBrush.Mosaic
                         Math.Abs(strip.End - to) <= edgeTolerance && Math.Abs(strip.Offset) <= width)
                         .Select(strip => strip.Rgb).Distinct().ToArray();
                     if (colors.Length != 1) return Empty;
-                    ranges[i] = new Band(ordered[i].Value, ordered[i + 1].Value, colors[0]);
+                    ranges[i] = new Band(i + 1, ordered[i].Value, ordered[i + 1].Value, colors[0]);
                 }
                 return new MosaicPalette(ranges);
             }
@@ -132,11 +139,12 @@ namespace FilledRegionBrush.Mosaic
             }
         }
 
-        private sealed class Band
+        internal sealed class Band
         {
+            public readonly int Number;
             public readonly decimal From, To;
             public readonly int Rgb;
-            public Band(decimal from, decimal to, int rgb) { From = from; To = to; Rgb = rgb; }
+            public Band(int number, decimal from, decimal to, int rgb) { Number = number; From = from; To = to; Rgb = rgb; }
         }
     }
 }

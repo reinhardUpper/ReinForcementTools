@@ -88,8 +88,8 @@ public sealed class App : IExternalApplication
 
     private static void CreateRibbon(UIControlledApplication application)
     {
-        const string tabName = "Рисование штриховки";
-        const string panelName = "Контекстный фильтр";
+        const string tabName = "Инструменты армирования";
+        const string panelName = "Универсальные плагины";
 
         try
         {

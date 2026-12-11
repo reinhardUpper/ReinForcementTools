@@ -5,6 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $addinId = '66F91151-86A7-4EA7-8537-8724A6EA580D'
 $filterAddinId = '90C30BBC-E53B-4D76-B461-9DDC5B0FA4BF'
+$legacyMosaicId = '5E5A258A-15A8-4146-BE18-3CE0424F383D'
 $revitVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'RevitVersion.txt') -Raw).Trim()
 if ($revitVersion -notin @('2019', '2021')) {
     throw "Unsupported Revit version: $revitVersion"
@@ -81,6 +82,24 @@ $manifest = @"
 "@
 [xml]$parsed = $manifest
 [System.IO.File]::WriteAllText($manifestPath, $parsed.OuterXml, (New-Object System.Text.UTF8Encoding($false)))
+
+$legacyManifest = Join-Path $InstallRoot 'MosaicValuePicker.addin'
+if (Test-Path -LiteralPath $legacyManifest -PathType Leaf) {
+    $legacyEntries = @()
+    try {
+        [xml]$legacyXml = Get-Content -LiteralPath $legacyManifest -Raw
+        $legacyEntries = @($legacyXml.RevitAddIns.AddIn | Where-Object { $_ })
+    } catch {
+        Write-Warning 'The old MosaicValuePicker manifest could not be read. It was left in place.'
+    }
+    if ($legacyEntries.Count -eq 1 -and $legacyEntries[0].AddInId -eq $legacyMosaicId -and
+        $legacyEntries[0].FullClassName -eq 'MosaicValuePicker.App') {
+        $backup = $legacyManifest + '.disabled'
+        if (Test-Path -LiteralPath $backup) { $backup = $legacyManifest + '.' + [guid]::NewGuid().ToString('N') + '.disabled' }
+        Move-Item -LiteralPath $legacyManifest -Destination $backup
+        Write-Host "Disabled the superseded MosaicValuePicker registration: $backup"
+    }
+}
 
 Write-Host "Installed: $targetDll"
 Write-Host "Installed: $filterDll"

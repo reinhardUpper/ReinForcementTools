@@ -22,10 +22,9 @@ namespace FilledRegionBrush.Mosaic
                     return Result.Cancelled;
                 }
 
-                var import = MosaicSource.PickImport(uiDoc);
-                if (import == null) return Result.Cancelled;
-                var mosaic = MosaicSource.OpenOriginalDxf();
-                if (mosaic == null) return Result.Cancelled;
+                var source = MosaicSource.Choose(uiDoc, view);
+                if (source == null) return Result.Cancelled;
+                var mosaic = MosaicIndex.Load(source.FilePath);
                 if (mosaic.Faces.Count == 0 || mosaic.MatchedValueCount == 0 || mosaic.Ambiguous != 0)
                 {
                     TaskDialog.Show("Среднее по линии", string.Format(CultureInfo.CurrentCulture,
@@ -38,7 +37,8 @@ namespace FilledRegionBrush.Mosaic
                 if (window == null)
                     throw new InvalidOperationException("Не удалось определить границы открытого плана.");
 
-                var inverse = import.GetTotalTransform().Inverse;
+                var inverse = source.Import.GetTotalTransform().Inverse;
+                source.Remember(view);
                 CoordinateMode chosenMode = null;
                 var editor = new MosaicLineEditor(window, view.RightDirection, view.UpDirection,
                     (start, end) => Analyze(mosaic, inverse.OfPoint(start), inverse.OfPoint(end), ref chosenMode));

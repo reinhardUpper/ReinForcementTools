@@ -18,23 +18,7 @@ $ambiguous = $type.GetProperty('Ambiguous').GetValue($index, $null)
 if ($count -ne 7841 -or $values -ne 7841 -or $matched -ne 7841 -or $unmatched -ne 0 -or $ambiguous -ne 0) {
     throw "Unexpected counts: faces=$count values=$values matched=$matched unmatched=$unmatched ambiguous=$ambiguous"
 }
-$find = $type.GetMethod('Find')
-$first = $find.Invoke($index, @([double]70.95, [double]-1.05))
-$second = $find.Invoke($index, @([double]71.25, [double]-1.05))
-$edge = $find.Invoke($index, @([double]71.1, [double]-1.05))
-if ($first.Count -ne 1 -or $second.Count -ne 1 -or $edge.Count -ne 2) {
-    throw "Unexpected hit counts: first=$($first.Count) second=$($second.Count) edge=$($edge.Count)"
-}
-$hitType = $first[0].GetType()
-$faceField = $hitType.GetField('Face')
-$faceType = $faceField.GetValue($first[0]).GetType()
-$valueField = $faceType.GetField('Value')
-$firstValue = $valueField.GetValue($faceField.GetValue($first[0]))
-$secondValue = $valueField.GetValue($faceField.GetValue($second[0]))
-if ($firstValue -ne '8.3' -or $secondValue -ne '8.2') {
-    throw "Unexpected values: $firstValue, $secondValue"
-}
-Write-Output "C# DXF parser OK: $count pairs; 8.3 / 8.2; common edge has two hits."
+Write-Output "C# DXF parser OK: $matched pairs."
 
 $pointType = $assembly.GetType('MosaicValuePicker.DxfPoint', $true)
 $analysisType = $assembly.GetType('MosaicValuePicker.MosaicLineAnalysis', $true)
@@ -59,10 +43,16 @@ Assert-LineResult 'Reversed segment' @(71.25,-1.05,70.95,-1.05) 2 8.25d
 Assert-LineResult 'Unequal crossing lengths' @(71.08,-1.05,71.37,-1.05) 2 8.25d
 Assert-LineResult 'Segment starts outside' @(70.7,-1.05,71.25,-1.05) 2 8.25d
 Assert-LineResult 'Segment stays inside one cell' @(70.87,-1.05,71.03,-1.05) 1 8.3d
+Assert-LineResult 'Segment stays inside the next cell' @(71.17,-1.05,71.33,-1.05) 1 8.2d
 Assert-LineResult 'Shared edge only' @(71.1,-1.1,71.1,-1.0) 0 $null
 Assert-LineResult 'Ends at neighboring corner' @(70.95,-1.05,71.1,-0.9) 1 8.3d
 Assert-LineResult 'Outside the mosaic' @(0,0,2,2) 0 $null
-$secondFace = $faceField.GetValue($second[0])
+$faceType = $assembly.GetType('MosaicValuePicker.Face', $true)
+$idField = $faceType.GetField('ElementId')
+$valueField = $faceType.GetField('Value')
+$secondFace = $type.GetField('Faces').GetValue($index) |
+    Where-Object { $idField.GetValue($_) -eq '865' } | Select-Object -First 1
+$secondValue = $valueField.GetValue($secondFace)
 try {
     $valueField.SetValue($secondFace, $null)
     Assert-LineResult 'Missing label' @(70.95,-1.05,71.25,-1.05) 1 8.3d 1

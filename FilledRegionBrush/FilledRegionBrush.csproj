@@ -62,6 +62,9 @@
     <Compile Include="Mosaic\MosaicLineEditor.cs" />
     <Compile Include="Mosaic\MosaicPalette.cs" />
     <Compile Include="Mosaic\MosaicSource.cs" />
+    <Compile Include="Mosaic\MosaicFillGrid.cs" />
+    <Compile Include="Mosaic\OrthogonalContourSimplification.cs" />
+    <Compile Include="Mosaic\MosaicBrushSource.cs" />
     <EmbeddedResource Include="Resources\Brush16.png">
       <LogicalName>FilledRegionBrush.Resources.Brush16.png</LogicalName>
     </EmbeddedResource>

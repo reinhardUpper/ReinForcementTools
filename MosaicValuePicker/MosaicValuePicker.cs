@@ -6,7 +6,6 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
-using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using Autodesk.Revit.UI.Selection;
@@ -24,14 +23,6 @@ namespace MosaicValuePicker
                 .FirstOrDefault(item => item.Name == "Мозаика ЛИРА")
                 ?? application.CreateRibbonPanel(tabName, "Мозаика ЛИРА");
             panel.AddItem(new PushButtonData(
-                "MosaicValuePicker.Pick",
-                "Значение\nмозаики",
-                Assembly.GetExecutingAssembly().Location,
-                typeof(PickMosaicValueCommand).FullName)
-            {
-                ToolTip = "Показать значение конечного элемента из DXF ЛИРА-САПР по точке на плане"
-            });
-            panel.AddItem(new PushButtonData(
                 "MosaicValuePicker.Average",
                 "Среднее\nпо линии",
                 Assembly.GetExecutingAssembly().Location,
@@ -43,107 +34,6 @@ namespace MosaicValuePicker
         }
 
         public Result OnShutdown(UIControlledApplication application) { return Result.Succeeded; }
-    }
-
-    [Transaction(TransactionMode.Manual)]
-    public sealed class PickMosaicValueCommand : IExternalCommand
-    {
-        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
-        {
-            try
-            {
-                var uiDoc = commandData.Application.ActiveUIDocument;
-                if (uiDoc == null) { message = "Нет открытого документа."; return Result.Failed; }
-                if (!(uiDoc.ActiveView is ViewPlan))
-                {
-                    TaskDialog.Show("Мозаика ЛИРА", "Откройте план плиты и запустите команду снова.");
-                    return Result.Cancelled;
-                }
-
-                var import = MosaicSource.PickImport(uiDoc);
-                if (import == null) { message = "Не выбран экземпляр DXF."; return Result.Failed; }
-
-                var mosaic = MosaicSource.OpenOriginalDxf();
-                if (mosaic == null) return Result.Cancelled;
-                if (mosaic.MatchedValueCount == 0 || mosaic.Unmatched != 0 || mosaic.Ambiguous != 0)
-                {
-                    message = string.Format(CultureInfo.InvariantCulture,
-                        "Связь подписей и граней не однозначна: пропущено {0}, неоднозначно {1}.",
-                        mosaic.Unmatched, mosaic.Ambiguous);
-                    TaskDialog.Show("Мозаика ЛИРА", message);
-                    return Result.Failed;
-                }
-
-                TaskDialog.Show("Мозаика ЛИРА",
-                    string.Format(CultureInfo.InvariantCulture,
-                    "Найдено {0} граней и {1} подписей. Щёлкайте внутри ячеек на плане; Esc завершает команду.",
-                    mosaic.Faces.Count, mosaic.ValueCount));
-
-                // Revit stores model coordinates in feet. Depending on CAD import settings,
-                // GetTotalTransform().Inverse can return either source coordinates or feet.
-                // For this DXF the two possibilities are distinguishable by its bounds.
-                var modes = CoordinateMode.Supported;
-                CoordinateMode chosenMode = null;
-                while (true)
-                {
-                    XYZ picked;
-                    try
-                    {
-                        picked = uiDoc.Selection.PickPoint(ObjectSnapTypes.None,
-                            "Щёлкните внутри ячейки мозаики; Esc — завершить");
-                    }
-                    catch (Autodesk.Revit.Exceptions.OperationCanceledException)
-                    {
-                        return Result.Succeeded;
-                    }
-
-                    // Read the transform for every click so a moved or rotated CAD instance
-                    // is never handled with a stale placement.
-                    var local = import.GetTotalTransform().Inverse.OfPoint(picked);
-                    var candidates = new List<ModeHit>();
-                    foreach (var mode in chosenMode == null ? modes : new[] { chosenMode })
-                    {
-                        var hits = mosaic.Find(local.X / mode.FeetPerDxfUnit,
-                            local.Y / mode.FeetPerDxfUnit);
-                        if (hits.Count > 0) candidates.Add(new ModeHit(mode, hits));
-                    }
-
-                    if (candidates.Count == 1) chosenMode = candidates[0].Mode;
-                    var output = new StringBuilder();
-                    if (candidates.Count == 0)
-                    {
-                        output.AppendLine("В этой точке грань DXF не найдена.");
-                        output.AppendFormat(CultureInfo.InvariantCulture,
-                            "Локальная точка Revit: X={0:F4}, Y={1:F4} фут.", local.X, local.Y);
-                        output.AppendLine();
-                        output.AppendLine("Проверьте, что выбран тот же DXF и его единицы/масштаб при вставке.");
-                    }
-                    else if (candidates.Count > 1)
-                    {
-                        output.AppendLine("Масштаб подложки неоднозначен. Результат не выбран.");
-                        foreach (var candidate in candidates)
-                            output.AppendLine(candidate.Mode.Name + ": " + FormatHits(candidate.Hits));
-                    }
-                    else
-                    {
-                        var candidate = candidates[0];
-                        output.AppendLine(candidate.Mode.Name);
-                        if (candidate.Hits.Count != 1 || candidate.Hits[0].OnBoundary)
-                            output.AppendLine("Точка на границе: значение неоднозначно.");
-                        output.AppendLine(FormatHits(candidate.Hits));
-                    }
-                    TaskDialog.Show("Значение мозаики", output.ToString());
-                }
-            }
-            catch (Autodesk.Revit.Exceptions.OperationCanceledException) { return Result.Cancelled; }
-            catch (Exception exception) { message = exception.Message; return Result.Failed; }
-        }
-
-        private static string FormatHits(IEnumerable<FaceHit> hits)
-        {
-            return string.Join(Environment.NewLine, hits.Select(hit =>
-                "Элемент " + (hit.Face.ElementId ?? "?") + ": " + hit.Face.Value));
-        }
     }
 
     internal static class MosaicSource
@@ -191,20 +81,6 @@ namespace MosaicValuePicker
         public readonly double FeetPerDxfUnit;
         public CoordinateMode(string name, double feetPerDxfUnit)
         { Name = name; FeetPerDxfUnit = feetPerDxfUnit; }
-    }
-
-    internal sealed class ModeHit
-    {
-        public readonly CoordinateMode Mode;
-        public readonly List<FaceHit> Hits;
-        public ModeHit(CoordinateMode mode, List<FaceHit> hits) { Mode = mode; Hits = hits; }
-    }
-
-    internal sealed class FaceHit
-    {
-        public readonly Face Face;
-        public readonly bool OnBoundary;
-        public FaceHit(Face face, bool onBoundary) { Face = face; OnBoundary = onBoundary; }
     }
 
     internal sealed class Face
@@ -440,17 +316,6 @@ namespace MosaicValuePicker
                 }
             }
             return match;
-        }
-
-        public List<FaceHit> Find(double x, double y)
-        {
-            var hits = new List<FaceHit>();
-            foreach (var face in Faces)
-            {
-                bool boundary;
-                if (face.Contains(x, y, out boundary)) hits.Add(new FaceHit(face, boundary));
-            }
-            return hits;
         }
 
         private static string Key(double x, double y)

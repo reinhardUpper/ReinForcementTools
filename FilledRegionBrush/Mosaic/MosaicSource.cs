@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
 using Autodesk.Revit.DB;
@@ -11,34 +14,198 @@ using Autodesk.Revit.UI.Selection;
 
 namespace FilledRegionBrush.Mosaic
 {
-    internal static class MosaicSource
+    internal sealed class MosaicSource
     {
-        public static ImportInstance PickImport(UIDocument uiDoc)
-        {
-            var selectedImport = uiDoc.Selection.GetElementIds()
-                .Select(id => uiDoc.Document.GetElement(id))
-                .OfType<ImportInstance>().FirstOrDefault();
-            if (selectedImport != null) return selectedImport;
+        private static readonly ConditionalWeakTable<Document, Dictionary<string, Binding>> SessionChoices =
+            new ConditionalWeakTable<Document, Dictionary<string, Binding>>();
+        public readonly ImportInstance Import;
+        public readonly string FilePath;
+        private readonly string linkIdentity;
 
-            var reference = uiDoc.Selection.PickObject(
-                ObjectType.Element, new CadInstanceFilter(), "Выберите размещённый DXF на плане");
-            return uiDoc.Document.GetElement(reference) as ImportInstance;
+        private MosaicSource(ImportInstance import, string filePath, string linkIdentity)
+        { Import = import; FilePath = filePath; this.linkIdentity = linkIdentity; }
+
+        public static MosaicSource Choose(UIDocument uiDoc, ViewPlan view, bool change = false, string pathHint = null)
+        {
+            var remembered = ReadBinding(view);
+            var import = change ? null : GetRememberedImport(view, remembered);
+            if (import == null)
+            {
+                using (var collector = new FilteredElementCollector(view.Document, view.Id))
+                {
+                    var placed = collector.OfClass(typeof(ImportInstance)).Cast<ImportInstance>()
+                        .Where(i => IsOnPlan(i, view))
+                        .Select(i => new { Import = i, Name = LinkedPath(i) ?? TypeName(i) }).ToList();
+                    var dxfImports = placed.Where(i => IsDxf(i.Name)).Take(2).ToList();
+                    if (dxfImports.Count == 1) import = dxfImports[0].Import;
+                    else if (placed.Count == 1 && !Path.HasExtension(placed[0].Name)) import = placed[0].Import;
+                }
+            }
+            if (import == null && !change)
+            {
+                var selected = uiDoc.Selection.GetElementIds().Select(id => view.Document.GetElement(id))
+                    .OfType<ImportInstance>().Where(i => IsOnPlan(i, view)).Take(2).ToList();
+                if (selected.Count == 1) import = selected[0];
+            }
+            if (import == null)
+            {
+                var reference = uiDoc.Selection.PickObject(ObjectType.Element, new CadInstanceFilter(view),
+                    "Выберите размещённый DXF на плане");
+                import = view.Document.GetElement(reference) as ImportInstance;
+                if (import == null) return null;
+            }
+
+            string linkedPath = LinkedPath(import);
+            string identity = linkedPath ?? TypeName(import);
+            string path = null;
+            if (!change)
+            {
+                if (remembered != null && remembered.Matches(import, identity) && File.Exists(remembered.Path))
+                    path = remembered.Path;
+                else if (IsDxf(linkedPath) && File.Exists(linkedPath))
+                    path = linkedPath;
+            }
+            path = path ?? PickDxfPath(remembered?.Path ?? linkedPath ?? pathHint);
+            return path == null ? null : new MosaicSource(import, path, identity);
         }
 
-        public static MosaicIndex OpenOriginalDxf()
+        public static string RememberedPath(ViewPlan view)
+        {
+            var binding = ReadBinding(view);
+            var import = GetRememberedImport(view, binding);
+            return import != null && binding.Matches(import, LinkedPath(import) ?? TypeName(import)) && File.Exists(binding.Path)
+                ? binding.Path : null;
+        }
+
+        public void Remember(ViewPlan view)
+        {
+            string path = BindingPath(view);
+            var previous = ReadBinding(view);
+            if (previous != null && previous.Matches(Import, linkIdentity) && previous.Path == FilePath &&
+                (path == null || File.Exists(path))) return;
+
+            var choice = new Binding(Import.UniqueId, linkIdentity, FilePath);
+            SessionChoices.GetOrCreateValue(view.Document)[view.UniqueId] = choice;
+            if (path == null) return;
+
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllLines(temporary, new[] { choice.ImportId, choice.Identity, choice.Path });
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            { Debug.WriteLine("GridBrush DXF: " + ex.Message); }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                { Debug.WriteLine("GridBrush DXF: " + ex.Message); }
+            }
+        }
+
+        private static Binding ReadBinding(ViewPlan view)
+        {
+            var session = SessionChoices.GetOrCreateValue(view.Document);
+            Binding choice;
+            if (session.TryGetValue(view.UniqueId, out choice)) return choice;
+            string path = BindingPath(view);
+            if (path == null || !File.Exists(path)) return null;
+            try
+            {
+                var lines = File.ReadAllLines(path);
+                if (lines.Length != 3 || string.IsNullOrEmpty(lines[0]) || !IsDxf(lines[2])) return null;
+                choice = new Binding(lines[0], lines[1], lines[2]);
+                session[view.UniqueId] = choice;
+                return choice;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            { Debug.WriteLine("GridBrush DXF: " + ex.Message); return null; }
+        }
+
+        private static string BindingPath(ViewPlan view)
+        {
+            string modelPath = view.Document.PathName;
+            if (string.IsNullOrEmpty(modelPath)) return null;
+            string key = modelPath.ToUpperInvariant() + "|" + view.UniqueId;
+            using (var sha = SHA256.Create())
+            {
+                string name = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(key))).Replace("-", "");
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "FilledRegionGridBrush", "MosaicSources", name + ".txt");
+            }
+        }
+
+        private static ImportInstance GetRememberedImport(ViewPlan view, Binding binding)
+        {
+            if (binding == null) return null;
+            ImportInstance import;
+            try { import = view.Document.GetElement(binding.ImportId) as ImportInstance; }
+            catch (Autodesk.Revit.Exceptions.ArgumentException) { return null; }
+            return import != null && IsOnPlan(import, view) ? import : null;
+        }
+
+        private static bool IsOnPlan(ImportInstance import, ViewPlan view)
+        {
+            return (!import.ViewSpecific || import.OwnerViewId.Equals(view.Id)) && !import.IsHidden(view)
+                && (import.Category == null || !view.GetCategoryHidden(import.Category.Id));
+        }
+
+        private static string TypeName(ImportInstance import)
+        { return import.Document.GetElement(import.GetTypeId())?.Name ?? string.Empty; }
+
+        private static string LinkedPath(ImportInstance import)
+        {
+            if (!import.IsLinked) return null;
+            var type = import.Document.GetElement(import.GetTypeId());
+            if (type == null || !type.IsExternalFileReference()) return null;
+            try
+            {
+                using (var reference = type.GetExternalFileReference())
+                using (var path = reference?.GetAbsolutePath())
+                    return path == null ? null : ModelPathUtils.ConvertModelPathToUserVisiblePath(path);
+            }
+            catch (Autodesk.Revit.Exceptions.ArgumentException) { return null; }
+            catch (Autodesk.Revit.Exceptions.InvalidOperationException) { return null; }
+        }
+
+        private static bool IsDxf(string path)
+        { return path != null && path.EndsWith(".dxf", StringComparison.OrdinalIgnoreCase); }
+
+        private static string PickDxfPath(string lastPath)
         {
             using (var dialog = new OpenFileDialog())
             {
                 dialog.Title = "Выберите исходный DXF этой подложки";
                 dialog.Filter = "DXF (*.dxf)|*.dxf";
                 dialog.RestoreDirectory = true;
-                return dialog.ShowDialog() == DialogResult.OK ? MosaicIndex.Load(dialog.FileName) : null;
+                if (!string.IsNullOrWhiteSpace(lastPath))
+                {
+                    dialog.FileName = Path.GetFileName(lastPath);
+                    string folder = Path.GetDirectoryName(lastPath);
+                    if (Directory.Exists(folder)) dialog.InitialDirectory = folder;
+                }
+                return dialog.ShowDialog() == DialogResult.OK ? dialog.FileName : null;
             }
+        }
+
+        private sealed class Binding
+        {
+            public readonly string ImportId, Identity, Path;
+            public Binding(string importId, string identity, string path)
+            { ImportId = importId; Identity = identity; Path = path; }
+
+            public bool Matches(ImportInstance import, string identity)
+            { return ImportId == import.UniqueId && string.Equals(Identity, identity, StringComparison.OrdinalIgnoreCase); }
         }
 
         private sealed class CadInstanceFilter : ISelectionFilter
         {
-            public bool AllowElement(Element element) { return element is ImportInstance; }
+            private readonly ViewPlan view;
+            public CadInstanceFilter(ViewPlan view) { this.view = view; }
+            public bool AllowElement(Element element) { return element is ImportInstance import && IsOnPlan(import, view); }
             public bool AllowReference(Reference reference, XYZ position) { return false; }
         }
     }
@@ -65,6 +232,7 @@ namespace FilledRegionBrush.Mosaic
         public readonly double MinX, MaxX, MinY, MaxY;
         public string ElementId;
         public string Value;
+        public int? Rgb;
 
         public Face(List<DxfPoint> vertices)
         {
@@ -129,6 +297,12 @@ namespace FilledRegionBrush.Mosaic
         public MosaicPalette Palette { get; private set; }
 
         public static MosaicIndex Load(string path)
+        { return Load(path, false); }
+
+        public static MosaicIndex LoadForFill(string path)
+        { return Load(path, true); }
+
+        private static MosaicIndex Load(string path, bool includeHiddenPalette)
         {
             var index = new MosaicIndex();
             var values = new List<DxfText>();
@@ -166,7 +340,7 @@ namespace FilledRegionBrush.Mosaic
                 }
             }
             Flush(index, values, ids, palette, type, groups);
-            index.Palette = palette.Build();
+            index.Palette = palette.Build(includeHiddenPalette);
             index.ValueCount = values.Count;
             index.PairValues(values);
             if (ids.Count == index.Faces.Count)
@@ -200,7 +374,14 @@ namespace FilledRegionBrush.Mosaic
                     var point = new DxfPoint(Number(groups, 10 + i), Number(groups, 20 + i));
                     if (!vertices.Any(other => Distance(other, point) < 1e-9)) vertices.Add(point);
                 }
-                if (vertices.Count >= 3) index.Faces.Add(new Face(vertices));
+                if (vertices.Count >= 3)
+                {
+                    var face = new Face(vertices);
+                    int rgb;
+                    if (int.TryParse(Text(groups, 420), NumberStyles.Integer, CultureInfo.InvariantCulture, out rgb)
+                        && rgb >= 0 && rgb <= 0xffffff) face.Rgb = rgb;
+                    index.Faces.Add(face);
+                }
             }
             else if (type == "TEXT" && (layer == "layer_result_values" || layer == "layer_elements_ids"))
             {

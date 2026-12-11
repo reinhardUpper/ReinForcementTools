@@ -15,8 +15,8 @@ namespace FilledRegionBrush
 
         public Result OnStartup(UIControlledApplication application)
         {
-            const string tabName = "Рисование штриховки";
-            const string panelName = "Кисть";
+            const string tabName = "Инструменты армирования";
+            const string panelName = "Армирование плиты";
 
             try { application.CreateRibbonTab(tabName); }
             catch (Autodesk.Revit.Exceptions.ArgumentException) { /* Вкладка уже создана другим плагином. */ }
@@ -39,11 +39,7 @@ namespace FilledRegionBrush
             button.Image = LoadIcon("FilledRegionBrush.Resources.Brush16.png");
             button.LargeImage = LoadIcon("FilledRegionBrush.Resources.Brush32.png");
 
-            const string mosaicPanelName = "Мозаика ЛИРА";
-            var mosaicPanel = application.GetRibbonPanels(tabName)
-                .FirstOrDefault(item => item.Name == mosaicPanelName)
-                ?? application.CreateRibbonPanel(tabName, mosaicPanelName);
-            mosaicPanel.AddItem(new PushButtonData(
+            panel.AddItem(new PushButtonData(
                 "FilledRegionBrush.Mosaic.Average",
                 "Среднее\nпо линии",
                 Assembly.GetExecutingAssembly().Location,
@@ -52,13 +48,22 @@ namespace FilledRegionBrush
                 ToolTip = "Показать число пересечённых ячеек и среднюю интенсивность армирования"
             });
 
-            // The standalone mosaic add-in can register its button before or after this application.
+            // Older standalone versions may register these buttons before or after this application.
             reconcileMosaicButton = (sender, args) =>
             {
                 application.Idling -= reconcileMosaicButton;
                 reconcileMosaicButton = null;
-                foreach (var item in mosaicPanel.GetItems().Where(item => item.Name == "MosaicValuePicker.Average"))
-                    item.Visible = false;
+                try
+                {
+                    foreach (var oldPanel in application.GetRibbonPanels("Рисование штриховки").Where(item => item.Name == "Мозаика ЛИРА"))
+                    {
+                        var items = oldPanel.GetItems();
+                        var duplicates = items.Where(item => item.Name == "MosaicValuePicker.Average" || item.Name == "MosaicValuePicker.Pick").ToList();
+                        foreach (var item in duplicates) item.Visible = false;
+                        if (duplicates.Count != 0 && duplicates.Count == items.Count) oldPanel.Visible = false;
+                    }
+                }
+                catch (Autodesk.Revit.Exceptions.ArgumentException) { /* The older ribbon tab is absent. */ }
             };
             application.Idling += reconcileMosaicButton;
             return Result.Succeeded;
