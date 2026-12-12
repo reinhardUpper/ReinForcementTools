@@ -25,9 +25,35 @@ namespace FilledRegionBrush.Mosaic
         private MosaicSource(ImportInstance import, string filePath, string linkIdentity)
         { Import = import; FilePath = filePath; this.linkIdentity = linkIdentity; }
 
-        public static MosaicSource Choose(UIDocument uiDoc, ViewPlan view, bool change = false, string pathHint = null)
+        public static MosaicSource Choose(UIDocument uiDoc, ViewPlan view, bool change = false, string pathHint = null,
+            string chosenFile = null)
         {
             var remembered = ReadBinding(view);
+            var import = FindImport(uiDoc, view, remembered, change);
+            if (import == null)
+            {
+                var reference = uiDoc.Selection.PickObject(ObjectType.Element, new CadInstanceFilter(view),
+                    "Выберите размещённый DXF на плане");
+                import = view.Document.GetElement(reference) as ImportInstance;
+                if (import == null) return null;
+            }
+
+            var known = change ? null : ResolveFile(import, remembered, chosenFile);
+            if (known != null) return known;
+            string linkedPath = LinkedPath(import);
+            string path = PickDxfPath(remembered?.Path ?? linkedPath ?? pathHint);
+            return path == null ? null : new MosaicSource(import, path, linkedPath ?? TypeName(import));
+        }
+
+        public static MosaicSource KnownOnView(UIDocument uiDoc, ViewPlan view)
+        {
+            var remembered = ReadBinding(view);
+            var import = FindImport(uiDoc, view, remembered, false);
+            return import == null ? null : ResolveFile(import, remembered, null);
+        }
+
+        private static ImportInstance FindImport(UIDocument uiDoc, ViewPlan view, Binding remembered, bool change)
+        {
             var import = change ? null : GetRememberedImport(view, remembered);
             if (import == null)
             {
@@ -47,34 +73,17 @@ namespace FilledRegionBrush.Mosaic
                     .OfType<ImportInstance>().Where(i => IsOnPlan(i, view)).Take(2).ToList();
                 if (selected.Count == 1) import = selected[0];
             }
-            if (import == null)
-            {
-                var reference = uiDoc.Selection.PickObject(ObjectType.Element, new CadInstanceFilter(view),
-                    "Выберите размещённый DXF на плане");
-                import = view.Document.GetElement(reference) as ImportInstance;
-                if (import == null) return null;
-            }
-
-            string linkedPath = LinkedPath(import);
-            string identity = linkedPath ?? TypeName(import);
-            string path = null;
-            if (!change)
-            {
-                if (remembered != null && remembered.Matches(import, identity) && File.Exists(remembered.Path))
-                    path = remembered.Path;
-                else if (IsDxf(linkedPath) && File.Exists(linkedPath))
-                    path = linkedPath;
-            }
-            path = path ?? PickDxfPath(remembered?.Path ?? linkedPath ?? pathHint);
-            return path == null ? null : new MosaicSource(import, path, identity);
+            return import;
         }
 
-        public static string RememberedPath(ViewPlan view)
+        private static MosaicSource ResolveFile(ImportInstance import, Binding remembered, string chosenFile)
         {
-            var binding = ReadBinding(view);
-            var import = GetRememberedImport(view, binding);
-            return import != null && binding.Matches(import, LinkedPath(import) ?? TypeName(import)) && File.Exists(binding.Path)
-                ? binding.Path : null;
+            string linkedPath = LinkedPath(import);
+            string identity = linkedPath ?? TypeName(import);
+            if (IsDxf(chosenFile) && File.Exists(chosenFile)) return new MosaicSource(import, chosenFile, identity);
+            if (remembered != null && remembered.Matches(import, identity) && File.Exists(remembered.Path))
+                return new MosaicSource(import, remembered.Path, identity);
+            return IsDxf(linkedPath) && File.Exists(linkedPath) ? new MosaicSource(import, linkedPath, identity) : null;
         }
 
         public void Remember(ViewPlan view)
@@ -174,7 +183,7 @@ namespace FilledRegionBrush.Mosaic
         private static bool IsDxf(string path)
         { return path != null && path.EndsWith(".dxf", StringComparison.OrdinalIgnoreCase); }
 
-        private static string PickDxfPath(string lastPath)
+        public static string PickDxfPath(string lastPath, IWin32Window owner = null)
         {
             using (var dialog = new OpenFileDialog())
             {
@@ -187,7 +196,8 @@ namespace FilledRegionBrush.Mosaic
                     string folder = Path.GetDirectoryName(lastPath);
                     if (Directory.Exists(folder)) dialog.InitialDirectory = folder;
                 }
-                return dialog.ShowDialog() == DialogResult.OK ? dialog.FileName : null;
+                var result = owner == null ? dialog.ShowDialog() : dialog.ShowDialog(owner);
+                return result == DialogResult.OK ? dialog.FileName : null;
             }
         }
 

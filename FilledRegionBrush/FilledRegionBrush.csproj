@@ -65,6 +65,9 @@
     <Compile Include="Mosaic\MosaicFillGrid.cs" />
     <Compile Include="Mosaic\OrthogonalContourSimplification.cs" />
     <Compile Include="Mosaic\MosaicBrushSource.cs" />
+    <Compile Include="Mosaic\MosaicRebarScale.cs" />
+    <Compile Include="Mosaic\MosaicRebarLayout.cs" />
+    <Compile Include="Mosaic\RebarAnchorage.cs" />
     <EmbeddedResource Include="Resources\Brush16.png">
       <LogicalName>FilledRegionBrush.Resources.Brush16.png</LogicalName>
     </EmbeddedResource>

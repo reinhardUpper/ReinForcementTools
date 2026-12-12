@@ -44,6 +44,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public double SpacingMm = 250;
         public bool Vertical;
         public string DxfPath;
+        public string ScalePath;
         static string FilePath
         {
             get
@@ -59,22 +60,48 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         }
         public static BrushSettings Load()
         {
-            BrushSettings result = new BrushSettings();
             try
             {
-                if (!System.IO.File.Exists(FilePath)) return result;
-                string[] parts = System.IO.File.ReadAllText(FilePath).TrimEnd('\r', '\n').Split('|');
-                bool current = parts.Length == 5 && parts[0] == "2";
-                if (!current && (parts.Length != 3 || parts[0] != "1")) return result;
-                double value;
-                if (ReadNumber(parts[1], 0, 100000, out value)) result.AnchorLengthMm = value;
-                if (ReadNumber(parts[2], 1, 10000, out value)) result.SpacingMm = value;
-                if (current) { result.Vertical = parts[3] == "1"; result.DxfPath = parts[4]; }
+                if (System.IO.File.Exists(FilePath)) return Parse(System.IO.File.ReadAllText(FilePath));
             }
             catch (Exception ex) { Debug.WriteLine("GridBrush: настройки не прочитаны: " + ex.Message); }
+            return new BrushSettings();
+        }
+
+        static BrushSettings Parse(string text)
+        {
+            var result = new BrushSettings();
+            string[] parts = text.TrimEnd('\r', '\n').Split('|');
+            bool hasScale = parts.Length == 6 && parts[0] == "3";
+            bool hasPaths = hasScale || parts.Length == 5 && parts[0] == "2";
+            if (!hasPaths && (parts.Length != 3 || parts[0] != "1")) return result;
+            double value;
+            if (ReadNumber(parts[1], 0, 100000, out value)) result.AnchorLengthMm = value;
+            if (ReadNumber(parts[2], 1, 10000, out value)) result.SpacingMm = value;
+            if (hasPaths) { result.Vertical = parts[3] == "1"; result.DxfPath = parts[4]; }
+            if (hasScale && parts[5].Length != 0) result.ScalePath = parts[5];
             return result;
         }
-        public static void Save(double anchorLengthMm, double spacingMm, bool vertical, string dxfPath)
+
+        string Serialize()
+        {
+            return string.Join("|", "3", AnchorLengthMm.ToString("R", CultureInfo.InvariantCulture),
+                SpacingMm.ToString("R", CultureInfo.InvariantCulture), Vertical ? "1" : "0", DxfPath ?? "", ScalePath ?? "");
+        }
+
+        public MosaicRebarScale LoadScale()
+        {
+            if (string.IsNullOrEmpty(ScalePath)) return null;
+            try { return MosaicRebarScale.Load(ScalePath); }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is System.IO.InvalidDataException ||
+                ex is UnauthorizedAccessException || ex is ArgumentException)
+            {
+                Debug.WriteLine("GridBrush SHK: " + ex.Message);
+                return null;
+            }
+        }
+
+        public void Save()
         {
             string temporary = null;
             try
@@ -82,8 +109,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 string path = FilePath;
                 System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
                 temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                System.IO.File.WriteAllText(temporary, "2|" + anchorLengthMm.ToString("R", CultureInfo.InvariantCulture)
-                    + "|" + spacingMm.ToString("R", CultureInfo.InvariantCulture) + "|" + (vertical ? "1" : "0") + "|" + (dxfPath ?? ""));
+                System.IO.File.WriteAllText(temporary, Serialize());
                 if (System.IO.File.Exists(path)) System.IO.File.Replace(temporary, path, null);
                 else System.IO.File.Move(temporary, path);
             }
@@ -112,11 +138,17 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public XYZ Origin;
         public MosaicBrushStyle DxfStyle;
         public MosaicFillGrid.FillSelection DxfSelection;
+        public string DxfSourcePath;
+        public double? AnchorOverrideMm;
+        public bool AnchorEdited;
+        public List<AxisRun> PreviewRuns;
+        public List<AxisRun> PreviewExtensions;
         public bool Simplified;
         public bool AutomaticDxf;
         public bool FromOriginal;
         public Zone Draft;
         public HashSet<P> Cells = new HashSet<P>();
+        public HashSet<P> ExactCells;
         public HashSet<P> Partial = new HashSet<P>();
         public HashSet<P> Problems = new HashSet<P>();
         public List<UV[]> Closures = new List<UV[]>();
@@ -131,10 +163,14 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 Origin = Origin,
                 DxfStyle = DxfStyle,
                 DxfSelection = DxfSelection,
+                DxfSourcePath = DxfSourcePath,
+                AnchorOverrideMm = AnchorOverrideMm,
+                AnchorEdited = AnchorEdited,
                 Simplified = Simplified,
                 AutomaticDxf = AutomaticDxf,
                 FromOriginal = FromOriginal,
                 Cells = new HashSet<P>(Cells),
+                ExactCells = ExactCells == null ? null : new HashSet<P>(ExactCells),
                 Partial = new HashSet<P>(Partial),
                 Problems = new HashSet<P>(Problems),
                 Closures = Closures.Select(p => new[] { p[0], p[1] }).ToList(),
@@ -146,19 +182,65 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             };
         }
     }
+
+    static HashSet<P> SimplifiedCore(Zone zone, bool vertical)
+    {
+        double stepX = CellX(vertical), stepY = CellY(vertical);
+        var source = zone.DxfSelection;
+        // An untouched automatic contour can be simplified on the original DXF grid.
+        bool useDxf = source != null && zone.Cells.SetEquals(MosaicFillGrid.ToBrushCells(source, stepX, stepY));
+        var cells = OrthogonalContourSimplification.Simplify(useDxf ? source.Cells : zone.Cells);
+        return useDxf ? MosaicFillGrid.ProjectSimplifiedCells(source, cells, stepX, stepY) : cells;
+    }
+
+    static void ToggleSimplification(Zone zone)
+    {
+        if (zone.Simplified && zone.ExactCells != null)
+        {
+            zone.Cells = zone.ExactCells;
+            zone.ExactCells = null;
+        }
+        zone.Simplified = !zone.Simplified;
+    }
+
+    static bool EditCore(Zone zone, IReadOnlyList<P> stroke, bool erase, bool vertical)
+    {
+        var visible = zone.Simplified && zone.ExactCells == null ? SimplifiedCore(zone, vertical) : zone.Cells;
+        var changed = stroke.Where(cell => visible.Contains(cell) == erase).ToList();
+        if (changed.Count == 0) return false;
+
+        // Keep the exact contour available and edit the visible contour without running simplification again.
+        if (!ReferenceEquals(visible, zone.Cells))
+        {
+            zone.ExactCells = zone.Cells;
+            zone.Cells = visible;
+        }
+        if (erase)
+        {
+            zone.Cells.ExceptWith(changed);
+            zone.ExactCells?.ExceptWith(changed);
+        }
+        else
+        {
+            zone.Cells.UnionWith(changed);
+            zone.ExactCells?.UnionWith(changed);
+        }
+        return true;
+    }
+
     sealed class GridRect
     {
         public long L, R, B, T;
         public GridRect(long l, long r, long b, long t) { L = l; R = r; B = b; T = t; }
     }
     static long Tick(double feet) { return (long)Math.Round(feet * 304800.0); }
-    static List<GridRect> ZoneRects(IEnumerable<Zone> zones, XYZ reference, XYZ right, XYZ up, bool vertical, double length)
+    static List<GridRect> ZoneRects(IEnumerable<Zone> zones, XYZ reference, XYZ right, XYZ up, bool vertical, double length, bool anchorEnabled)
     {
         List<GridRect> result = new List<GridRect>();
         foreach (Zone z in zones)
         {
             long x = Tick((z.Origin - reference).DotProduct(right)), y = Tick((z.Origin - reference).DotProduct(up));
-            foreach (AxisRun r in Expand(z.Cells, length, vertical))
+            foreach (AxisRun r in Expand(z.Cells, anchorEnabled ? z.AnchorOverrideMm ?? length : 0, vertical))
                 result.Add(vertical ? new GridRect(x + r.Row * TransverseTicks, x + (r.Row + 1L) * TransverseTicks, y + r.A, y + r.B)
                     : new GridRect(x + r.A, x + r.B, y + r.Row * TransverseTicks, y + (r.Row + 1L) * TransverseTicks));
         }
@@ -202,11 +284,11 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         return Boundaries(cells).Select(loop => loop.Select(p => new UV(xs[p.X] / 304800.0, ys[p.Y] / 304800.0)).ToList()).ToList();
     }
 
-    static bool MatchesSavedZones(FilledRegion source, List<Zone> zones, XYZ right, XYZ up, bool vertical, double length)
+    static bool MatchesSavedZones(FilledRegion source, List<Zone> zones, XYZ right, XYZ up, bool vertical, double length, bool anchorEnabled)
     {
         var origin = zones[0].Origin;
         var actual = SourceRects(source.GetBoundaries(), origin, right, up);
-        var expected = ZoneRects(zones, origin, right, up, vertical, length);
+        var expected = ZoneRects(zones, origin, right, up, vertical, length, anchorEnabled);
         if (SameRects(actual, expected)) return true;
 
         int count = expected.Count;
@@ -293,13 +375,33 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         return zones;
     }
 
-    static bool ChooseDirection(out bool vertical, ref double spacingMm, bool lastVertical, string dxfPath)
+    static bool PickRebarScale(F.IWin32Window owner, MosaicRebarScale previous, out MosaicRebarScale scale)
+    {
+        scale = null;
+        using (var dialog = new F.OpenFileDialog { Filter = "Шкала ЛИРА-САПР (*.shk)|*.shk",
+            CheckFileExists = true, RestoreDirectory = true })
+        {
+            if (previous != null) dialog.FileName = previous.FilePath;
+            if (dialog.ShowDialog(owner) != F.DialogResult.OK) return false;
+            try { scale = MosaicRebarScale.Load(dialog.FileName); return true; }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is System.IO.InvalidDataException ||
+                ex is UnauthorizedAccessException || ex is InvalidOperationException)
+            { F.MessageBox.Show(owner, ex.Message, "Шкала ЛИРА", F.MessageBoxButtons.OK, F.MessageBoxIcon.Error); return false; }
+        }
+    }
+
+    static bool ChooseDirection(out bool vertical, ref double spacingMm, bool lastVertical, ref string dxfPath,
+        ref MosaicRebarScale scale, out string chosenFile)
     {
         bool chosenVertical = false;
+        string path = dxfPath, explicitFile = null;
+        MosaicRebarScale pickedScale = scale;
+        decimal manualSpacing = (decimal)spacingMm;
+        chosenFile = null;
         using (F.Form form = new F.Form
         {
-            Text = "Анкеровка и фоновое армирование",
-            ClientSize = new D.Size(450, 200),
+            Text = "Настройки раскладки",
+            ClientSize = new D.Size(470, 230),
             StartPosition = F.FormStartPosition.CenterScreen,
             FormBorderStyle = F.FormBorderStyle.FixedDialog,
             MaximizeBox = false,
@@ -307,30 +409,65 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             ShowInTaskbar = false
         })
         {
-            form.Controls.Add(new F.Label { Text = "Шаг фонового армирования:", Bounds = new D.Rectangle(14, 16, 235, 28) });
+            var scaleLabel = new F.Label { Text = "Без дополнительной шкалы", AutoEllipsis = true,
+                Bounds = new D.Rectangle(14, 20, 271, 22) };
+            var chooseScale = new F.Button { Text = "Выбрать шкалу…", Bounds = new D.Rectangle(288, 14, 134, 30) };
+            var clearScale = new F.Button { Text = "×", Bounds = new D.Rectangle(426, 14, 30, 30),
+                AccessibleName = "Снять шкалу ЛИРА" };
+            var dxfLabel = new F.Label { Text = "DXF · " + (path == null ? "не выбран" : System.IO.Path.GetFileName(path)),
+                AutoEllipsis = true, Bounds = new D.Rectangle(14, 59, 298, 22) };
+            var chooseDxf = new F.Button { Text = "Выбрать DXF…", Bounds = new D.Rectangle(319, 53, 137, 30) };
+            chooseDxf.Click += (s, e) =>
+            {
+                string candidate = MosaicSource.PickDxfPath(path, form);
+                if (candidate == null) return;
+                path = explicitFile = candidate;
+                dxfLabel.Text = "DXF · " + System.IO.Path.GetFileName(path);
+            };
+
+            form.Controls.Add(new F.Label { Text = "Шаг фонового армирования", Bounds = new D.Rectangle(14, 104, 238, 28) });
             F.NumericUpDown spacing = new F.NumericUpDown
             {
                 Minimum = 1,
                 Maximum = 10000,
                 DecimalPlaces = 1,
                 Increment = 25,
-                Value = (decimal)spacingMm,
-                Bounds = new D.Rectangle(258, 14, 110, 28)
+                Value = manualSpacing,
+                Bounds = new D.Rectangle(258, 100, 110, 28)
             };
+            Action updateScale = () =>
+            {
+                scaleLabel.Text = pickedScale == null ? "Без дополнительной шкалы" : System.IO.Path.GetFileName(pickedScale.FilePath);
+                clearScale.Enabled = pickedScale != null;
+                spacing.Value = pickedScale == null ? manualSpacing : pickedScale.PitchMm;
+                spacing.Enabled = pickedScale == null;
+            };
+            chooseScale.Click += (s, e) =>
+            {
+                MosaicRebarScale candidate;
+                if (!PickRebarScale(form, pickedScale, out candidate)) return;
+                if (pickedScale == null) manualSpacing = spacing.Value;
+                pickedScale = candidate; updateScale();
+            };
+            clearScale.Click += (s, e) => { pickedScale = null; updateScale(); };
+            updateScale();
             form.Controls.Add(spacing);
-            form.Controls.Add(new F.Label { Text = "мм", Bounds = new D.Rectangle(376, 18, 40, 24) });
-            form.Controls.Add(new F.Label { Text = "Размер вдоль анкеровки — 300 мм. Поперёк — выбранный шаг.", Bounds = new D.Rectangle(14, 53, 422, 38) });
-            F.Button horizontal = new F.Button { Text = "↔ По горизонтали", Bounds = new D.Rectangle(14, 105, 202, 48) };
-            F.Button verticalButton = new F.Button { Text = "↕ По вертикали", Bounds = new D.Rectangle(234, 105, 202, 48) };
+            form.Controls.Add(new F.Label { Text = "мм", Bounds = new D.Rectangle(376, 104, 40, 24) });
+            form.Controls.Add(new F.Label { Text = "Направление анкеровки", Bounds = new D.Rectangle(14, 143, 422, 22) });
+            F.Button horizontal = new F.Button { Text = "↔ По горизонтали", Bounds = new D.Rectangle(14, 169, 213, 43) };
+            F.Button verticalButton = new F.Button { Text = "↕ По вертикали", Bounds = new D.Rectangle(243, 169, 213, 43) };
             form.AcceptButton = lastVertical ? verticalButton : horizontal;
-            form.Controls.Add(new F.Label { Text = "DXF: " + (string.IsNullOrEmpty(dxfPath) ? "не выбран" : System.IO.Path.GetFileName(dxfPath)),
-                Bounds = new D.Rectangle(14, 165, 422, 23), AutoEllipsis = true });
             horizontal.Click += (s, e) => { chosenVertical = false; form.DialogResult = F.DialogResult.OK; };
             verticalButton.Click += (s, e) => { chosenVertical = true; form.DialogResult = F.DialogResult.OK; };
-            form.Controls.Add(horizontal); form.Controls.Add(verticalButton);
+            form.Controls.AddRange(new F.Control[] { scaleLabel, chooseScale, clearScale, dxfLabel, chooseDxf, horizontal, verticalButton });
+            form.ActiveControl = chooseScale;
             bool accepted = form.ShowDialog(new Owner()) == F.DialogResult.OK;
             vertical = chosenVertical;
-            if (accepted) spacingMm = (double)spacing.Value;
+            if (accepted)
+            {
+                spacingMm = (double)(pickedScale == null ? spacing.Value : manualSpacing);
+                scale = pickedScale; dxfPath = path; chosenFile = explicitFile;
+            }
             return accepted;
         }
     }
@@ -346,7 +483,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         try
         {
             string[] data = entity.Get<string>(schema.GetField("Data")).Split('|');
-            if ((data.Length == 8 && (data[0] == "1" || data[0] == "3" || data[0] == "4")) || (data.Length == 7 && data[0] == "2"))
+            if ((data.Length == 8 && (data[0] == "1" || data[0] == "3" || data[0] == "4" || data[0] == "5")) || (data.Length == 7 && data[0] == "2"))
             { vertical = data[2] == "1"; return data[2] == "0" || data[2] == "1"; }
         }
         catch (Exception ex) { Debug.WriteLine(ex.Message); }
@@ -362,7 +499,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         try
         {
             string[] data = entity.Get<string>(schema.GetField("Data")).Split('|');
-            if (data.Length == 8 && (data[0] == "3" || data[0] == "4"))
+            if (data.Length == 8 && (data[0] == "3" || data[0] == "4" || data[0] == "5"))
             {
                 double pitch;
                 if (double.TryParse(data[4], NumberStyles.Float, CultureInfo.InvariantCulture, out pitch)
@@ -430,6 +567,26 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         return MergeRuns(core.Select(p => new AxisRun(vertical ? p.X : p.Y,
             (vertical ? p.Y : p.X) * CellTicks - length,
             ((vertical ? p.Y : p.X) + 1L) * CellTicks + length)));
+    }
+
+    static List<AxisRun> AnchorageExtensions(List<AxisRun> anchored, List<AxisRun> core)
+    {
+        var result = new List<AxisRun>();
+        int index = 0;
+        foreach (var run in anchored)
+        {
+            while (index < core.Count && (core[index].Row < run.Row ||
+                core[index].Row == run.Row && core[index].B <= run.A)) index++;
+            long start = run.A;
+            while (index < core.Count && core[index].Row == run.Row && core[index].A < run.B)
+            {
+                var inside = core[index++];
+                if (inside.A > start) result.Add(new AxisRun(run.Row, start, inside.A));
+                start = Math.Max(start, inside.B);
+            }
+            if (start < run.B) result.Add(new AxisRun(run.Row, start, run.B));
+        }
+        return result;
     }
 
     static bool SameRuns(List<AxisRun> a, List<AxisRun> b)
@@ -688,7 +845,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             builder.SetReadAccessLevel(AccessLevel.Public); builder.SetWriteAccessLevel(AccessLevel.Public);
             builder.AddSimpleField("Data", typeof(string)); schema = builder.Finish();
         }
-        string data = string.Join("|", new[] { "3", enabled ? "1" : "0", vertical ? "1" : "0",
+        string data = string.Join("|", new[] { "5", enabled ? "1" : "0", vertical ? "1" : "0",
             length.ToString("R", CultureInfo.InvariantCulture), BackgroundSpacingMm.ToString("R", CultureInfo.InvariantCulture), VectorText(right), VectorText(up),
             string.Join("#", zones.Where(z => z.Cells.Count > 0).Select(WriteZone)) });
         Entity entity = new Entity(schema); entity.Set<string>(schema.GetField("Data"), data); region.SetEntity(entity);
@@ -707,13 +864,23 @@ public class FilledRegionGridBrushCommand : IExternalCommand
     }
 
     static string WriteZone(Zone zone)
-    { return VectorText(zone.Origin) + "~" + WriteCells(zone.Cells); }
+    {
+        return VectorText(zone.Origin) + "~" + WriteCells(zone.Cells) + "~" +
+            (zone.AnchorOverrideMm.HasValue ? zone.AnchorOverrideMm.Value.ToString("R", CultureInfo.InvariantCulture) : "");
+    }
 
-    static Zone ReadZone(string text)
+    static Zone ReadZone(string text, bool hasAnchorOverride)
     {
         // Version 4 also appended rounding settings and the old contour after the saved cells.
         string[] fields = text.Split(new[] { '~' }, 3);
-        return new Zone { Origin = ParseVector(fields[0]), Prepared = true, Cells = ReadCells(fields[1]) };
+        var zone = new Zone { Origin = ParseVector(fields[0]), Prepared = true, Cells = ReadCells(fields[1]) };
+        if (hasAnchorOverride && fields.Length == 3 && fields[2].Length > 0)
+        {
+            double length = double.Parse(fields[2], CultureInfo.InvariantCulture);
+            if (double.IsNaN(length) || length < 0 || length > 100000) throw new FormatException("Неверная анкеровка зоны.");
+            zone.AnchorOverrideMm = length;
+        }
+        return zone;
     }
 
     static List<Zone> LoadZones(FilledRegion source, XYZ right, XYZ up, bool vertical, ref bool enabled, ref double length)
@@ -726,7 +893,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 try
                 {
                     string[] data = entity.Get<string>(schema.GetField("Data")).Split('|');
-                    bool hasSpacing = data.Length == 8 && (data[0] == "3" || data[0] == "4");
+                    bool hasSpacing = data.Length == 8 && (data[0] == "3" || data[0] == "4" || data[0] == "5");
                     bool v2 = data.Length == 7 && data[0] == "2";
                     int rightIndex = hasSpacing ? 5 : 4, upIndex = hasSpacing ? 6 : 5, zonesIndex = hasSpacing ? 7 : 6;
                     double savedSpacing = hasSpacing ? double.Parse(data[4], CultureInfo.InvariantCulture) : 300;
@@ -737,9 +904,9 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                         bool savedEnabled = data[1] == "1";
                         if (savedLength >= 0 && savedLength <= 100000 && !double.IsNaN(savedLength))
                         {
-                            List<Zone> saved = data[zonesIndex].Split('#').Select(ReadZone).ToList();
+                            List<Zone> saved = data[zonesIndex].Split('#').Select(zone => ReadZone(zone, data[0] == "5")).ToList();
                             if (saved.Count > 0 && saved.All(z => z.Cells.Count > 0)
-                                && MatchesSavedZones(source, saved, right, up, vertical, savedEnabled ? savedLength : 0))
+                                && MatchesSavedZones(source, saved, right, up, vertical, savedLength, savedEnabled))
                             {
                                 enabled = savedEnabled; length = savedLength; return saved;
                             }
@@ -831,7 +998,9 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         try
         {
             BrushSettings settings = BrushSettings.Load();
-            string dxfPath = MosaicSource.RememberedPath(view);
+            string dxfPath = MosaicSource.KnownOnView(ui, view)?.FilePath;
+            MosaicRebarScale initialScale = settings.LoadScale();
+            string requestedDxf = null;
             bool anchorEnabled = true;
             double anchorLength = settings.AnchorLengthMm;
             List<FilledRegion> selected = ui.Selection.GetElementIds().Select(id => doc.GetElement(id))
@@ -843,9 +1012,18 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             }
             FilledRegion original = selected.FirstOrDefault();
             bool vertical;
-            double spacingMm = DefaultSpacing(original, settings.SpacingMm);
-            if (!TrySavedDirection(original, out vertical))
-                if (!ChooseDirection(out vertical, ref spacingMm, settings.Vertical, dxfPath)) return Result.Cancelled;
+            double spacingMm;
+            if (TrySavedDirection(original, out vertical))
+                spacingMm = DefaultSpacing(original, settings.SpacingMm);
+            else
+            {
+                if (!ChooseDirection(out vertical, ref settings.SpacingMm, settings.Vertical, ref dxfPath, ref initialScale, out requestedDxf))
+                    return Result.Cancelled;
+                spacingMm = initialScale == null ? settings.SpacingMm : initialScale.PitchMm;
+                settings.Vertical = vertical;
+                settings.ScalePath = initialScale?.FilePath;
+                settings.Save();
+            }
             BackgroundSpacingMm = spacingMm;
             List<FilledRegionType> choices = new FilteredElementCollector(doc).OfClass(typeof(FilledRegionType))
                 .Cast<FilledRegionType>().OrderBy(t => t.Id.IntegerValue).Take(3).ToList();
@@ -879,26 +1057,38 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             UIView window = ui.GetOpenUIViews().FirstOrDefault(v => v.ViewId.Equals(view.Id));
             if (window == null) throw new InvalidOperationException("Не найдено окно вида.");
             List<BoundaryStyle> boundaryStyles = original == null ? new List<BoundaryStyle>() : ReadBoundaryStyles(original);
+            MosaicIndex preview = null;
+            if (dxfPath != null)
+            {
+                try { preview = MosaicIndex.LoadForFill(dxfPath); }
+                catch (Exception ex) when (ex is System.IO.IOException || ex is System.IO.InvalidDataException ||
+                    ex is UnauthorizedAccessException) { Debug.WriteLine("GridBrush DXF: " + ex.Message); }
+            }
             using (var visibility = new PlanHatchingPreview(ui, view))
             using (Editor editor = new Editor(ui, window, origin, view.RightDirection, view.UpDirection, zones, choices, type,
-                                              vertical, anchorEnabled, anchorLength, dxfPath, visibility))
+                vertical, anchorEnabled, anchorLength, dxfPath, preview, initialScale, requestedDxf, visibility, settings))
             {
                 while (editor.ShowDialog(new Owner()) == F.DialogResult.Retry)
                 {
                     try
                     {
-                        var choice = MosaicSource.Choose(ui, view, editor.ChoosingOtherMosaic, editor.LastDxfPath ?? settings.DxfPath);
+                        var choice = MosaicSource.Choose(ui, view, editor.ChoosingOtherMosaic,
+                            editor.LastDxfPath ?? settings.DxfPath, editor.RequestedDxfPath);
                         if (choice != null)
                         {
+                            var index = editor.ReadDxf(choice.FilePath);
                             var source = MosaicBrushSource.Load(doc, choice.FilePath, choice.Import.GetTotalTransform(), origin,
-                                view.RightDirection, view.UpDirection, editor.Zones.Where(z => z.DxfStyle != null).Select(z => z.DxfStyle));
+                                view.RightDirection, view.UpDirection, editor.Zones.Where(z => z.DxfStyle != null).Select(z => z.DxfStyle),
+                                editor.SelectedScale, index);
                             editor.SetMosaicSource(source);
                             choice.Remember(view);
-                            BrushSettings.Save(editor.AnchorLength, spacingMm, vertical, editor.LastDxfPath);
+                            settings.DxfPath = editor.LastDxfPath;
+                            settings.Save();
                         }
                     }
                     catch (Autodesk.Revit.Exceptions.OperationCanceledException) { }
-                    catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
+                    catch (Exception ex) when (ex is System.IO.IOException || ex is System.IO.InvalidDataException ||
+                        ex is UnauthorizedAccessException || ex is InvalidOperationException)
                     { TaskDialog.Show("Заполнение по DXF", ex.Message); }
                     editor.RefreshViewport();
                 }
@@ -913,6 +1103,8 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 using (Transaction t = new Transaction(doc, "Кисть 300: сохранить штриховки"))
                 {
                     t.Start();
+                    var savedTypes = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
+                    var savedLines = new Dictionary<string, ElementId>(StringComparer.OrdinalIgnoreCase);
                     foreach (var batch in batches)
                     {
                         var style = batch.Zones[0].DxfStyle;
@@ -924,10 +1116,18 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                         }
                         else
                         {
-                            var dxfType = style.EnsureType(doc, type);
-                            result = FilledRegion.Create(doc, dxfType.Id, view.Id, BuildLoops(batch.Contours, origin,
+                            ElementId typeId, lineId;
+                            if (!savedTypes.TryGetValue(style.Name, out typeId))
+                            {
+                                typeId = style.EnsureType(doc, type).Id;
+                                lineId = style.EnsureLineStyle(doc, PresetLinePattern);
+                                savedTypes.Add(style.Name, typeId);
+                                savedLines.Add(style.Name, lineId);
+                            }
+                            else lineId = savedLines[style.Name];
+                            result = FilledRegion.Create(doc, typeId, view.Id, BuildLoops(batch.Contours, origin,
                                 view.RightDirection, view.UpDirection, new List<BoundaryStyle>()));
-                            result.SetLineStyleId(style.EnsureLineStyle(doc, PresetLinePattern));
+                            result.SetLineStyleId(lineId);
                         }
                         bool pinned = result.Pinned;
                         if (pinned) result.Pinned = false;
@@ -945,18 +1145,20 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                         throw new InvalidOperationException("Транзакция не сохранена.");
                 }
                 ui.Selection.SetElementIds(created);
-                BrushSettings.Save(editor.AnchorLength, spacingMm, vertical, editor.LastDxfPath ?? settings.DxfPath);
+                settings.AnchorLengthMm = editor.AnchorLength;
+                settings.Vertical = vertical;
+                settings.DxfPath = editor.LastDxfPath ?? settings.DxfPath;
+                settings.Save();
                 if (created.Count == 0)
                 {
                     TaskDialog.Show("Кисть 300", "Штриховка удалена.");
                     return Result.Succeeded;
                 }
                 TaskDialog.Show("Кисть 300", string.Format(
-                    "Сохранено штриховок: {0}\nОсновных клеток: {1}\nОбщая площадь: {2:F2} м²\nТипы: {3}\nАнкеровка: {4}",
+                    "Сохранено штриховок: {0}\nОсновных клеток: {1}\nОбщая площадь: {2:F2} м²\nТипы: {3}",
                     created.Count, batches.Sum(b => b.Zones.Sum(z => z.Cells.Count)), batches.Sum(b => Math.Abs(b.Contours.Sum(loop => loop.Select((p, i) =>
                         p.U * loop[(i + 1) % loop.Count].V - loop[(i + 1) % loop.Count].U * p.V).Sum()) * 0.5)) * 0.09290304,
-                    string.Join(", ", batches.Select(b => b.Zones[0].DxfStyle == null ? type.Name : b.Zones[0].DxfStyle.Name).Distinct()),
-                    editor.AnchorEnabled ? editor.AnchorLength.ToString("0.#") + " мм с каждой стороны" : "выключена"));
+                    string.Join(", ", batches.Select(b => b.Zones[0].DxfStyle == null ? type.Name : b.Zones[0].DxfStyle.Name).Distinct())));
             }
             return Result.Succeeded;
         }
@@ -971,13 +1173,113 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public List<List<UV>> Contours;
     }
 
-    static List<RegionBatch> PrepareBatches(IEnumerable<Zone> zones, XYZ origin, XYZ right, XYZ up, bool vertical,
-        double length, double shortCurveTolerance)
+    sealed class RegionRun
     {
-        var result = new List<RegionBatch>();
-        foreach (var group in zones.Where(z => z.Cells.Count > 0).GroupBy(z => z.DxfStyle == null ? null : z.DxfStyle.Name))
+        public int Batch;
+        public long AcrossStart, AcrossEnd, Start, End;
+    }
+
+    static int Root(int[] parents, int index)
+    {
+        while (parents[index] != index)
         {
-            var batch = new RegionBatch { Zones = group.ToList(), Rects = ZoneRects(group, origin, right, up, vertical, length) };
+            parents[index] = parents[parents[index]];
+            index = parents[index];
+        }
+        return index;
+    }
+
+    static long RowBucket(long offset)
+    {
+        long remainder;
+        long row = Math.DivRem(offset, TransverseTicks, out remainder);
+        return remainder < 0 ? row - 1 : row;
+    }
+
+    static List<List<RegionBatch>> IntersectingBatches(List<RegionBatch> batches, bool vertical)
+    {
+        var parents = Enumerable.Range(0, batches.Count).ToArray();
+        var rows = new Dictionary<long, List<RegionRun>>();
+        for (int i = 0; i < batches.Count; i++)
+            foreach (var rect in batches[i].Rects)
+            {
+                var run = new RegionRun { Batch = i,
+                    AcrossStart = vertical ? rect.L : rect.B, AcrossEnd = vertical ? rect.R : rect.T,
+                    Start = vertical ? rect.B : rect.L, End = vertical ? rect.T : rect.R };
+                for (long row = RowBucket(run.AcrossStart), last = RowBucket(run.AcrossEnd - 1); row <= last; row++)
+                {
+                    List<RegionRun> runs;
+                    if (!rows.TryGetValue(row, out runs)) rows.Add(row, runs = new List<RegionRun>());
+                    runs.Add(run);
+                }
+            }
+        foreach (var row in rows.Values)
+        {
+            var active = new List<RegionRun>();
+            foreach (var run in row.OrderBy(r => r.Start))
+            {
+                active.RemoveAll(r => r.End <= run.Start);
+                foreach (var other in active)
+                {
+                    if (run.Batch == other.Batch || run.AcrossStart >= other.AcrossEnd || other.AcrossStart >= run.AcrossEnd) continue;
+                    int a = Root(parents, run.Batch), b = Root(parents, other.Batch);
+                    if (a != b) parents[b] = a;
+                }
+                active.Add(run);
+            }
+        }
+        return batches.Select((batch, index) => new { batch, index }).GroupBy(item => Root(parents, item.index))
+            .Select(group => group.Select(item => item.batch).ToList()).ToList();
+    }
+
+    static IEnumerable<RegionBatch> DxfBatches(IEnumerable<Zone> zones, XYZ origin, XYZ right, XYZ up,
+        bool vertical, double length, bool anchorEnabled)
+    {
+        foreach (var layer in zones.GroupBy(z => new { z.DxfStyle.Key, z.DxfStyle.Number }))
+        {
+            var batches = layer.Select(z => new RegionBatch { Zones = new List<Zone> { z },
+                Rects = ZoneRects(new[] { z }, origin, right, up, vertical, length, anchorEnabled) }).ToList();
+            while (batches.Count > 1)
+            {
+                var groups = IntersectingBatches(batches, vertical);
+                if (groups.Count == batches.Count) break;
+                var merged = new List<RegionBatch>(groups.Count);
+                foreach (var group in groups)
+                {
+                    if (group.Count == 1) { merged.Add(group[0]); continue; }
+                    var members = group.SelectMany(batch => batch.Zones).ToList();
+                    var dominant = members.OrderByDescending(z => z.DxfStyle.Diameter).First().DxfStyle;
+                    double longest = members.Where(z => z.DxfStyle.Diameter == dominant.Diameter)
+                        .Max(z => z.AnchorOverrideMm ?? length);
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        var zone = members[i];
+                        if (zone.DxfStyle.Diameter == dominant.Diameter) continue;
+                        var promoted = zone.Clone();
+                        promoted.Draft = zone.Draft ?? zone;
+                        promoted.DxfStyle = dominant;
+                        promoted.AnchorOverrideMm = Math.Max(zone.AnchorOverrideMm ?? length, longest);
+                        members[i] = promoted;
+                    }
+                    merged.Add(new RegionBatch { Zones = members,
+                        Rects = ZoneRects(members, origin, right, up, vertical, length, anchorEnabled) });
+                }
+                batches = merged;
+            }
+            foreach (var batch in batches) yield return batch;
+        }
+    }
+
+    static List<RegionBatch> PrepareBatches(IEnumerable<Zone> zones, XYZ origin, XYZ right, XYZ up, bool vertical,
+        double length, double shortCurveTolerance, bool anchorEnabled)
+    {
+        var nonempty = zones.Where(z => z.Cells.Count > 0).ToList();
+        var batches = DxfBatches(nonempty.Where(z => z.DxfStyle != null), origin, right, up, vertical, length, anchorEnabled).ToList();
+        var manual = nonempty.Where(z => z.DxfStyle == null).ToList();
+        if (manual.Count > 0)
+            batches.Insert(0, new RegionBatch { Zones = manual, Rects = ZoneRects(manual, origin, right, up, vertical, length, anchorEnabled) });
+        foreach (var batch in batches)
+        {
             batch.Contours = RectBoundaries(batch.Rects, shortCurveTolerance);
             foreach (var contour in batch.Contours)
                 for (int i = 0; i < contour.Count; i++)
@@ -986,9 +1288,8 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     if (Math.Abs(a.U - b.U) + Math.Abs(a.V - b.V) < Math.Max(shortCurveTolerance, 1.0 / 304.8))
                         throw new InvalidOperationException("В контуре есть сторона короче допустимого размера Revit.");
                 }
-            result.Add(batch);
         }
-        return result;
+        return batches;
     }
 
     static List<CurveLoop> BuildLoops(List<List<UV>> contours, XYZ origin, XYZ right, XYZ up, List<BoundaryStyle> styles)
@@ -1392,11 +1693,12 @@ public class FilledRegionGridBrushCommand : IExternalCommand
 
     private sealed class Snapshot
     {
+        public HashSet<P> AboveScale;
         public List<Zone> Zones;
         public int ActiveIndex;
         public FilledRegionType Type;
         public bool ApplyPresetLineStyle, AnchorEnabled;
-        public double AnchorLength;
+        public double AnchorLength, SpacingMm;
     }
 
     private sealed class Editor : F.Form
@@ -1404,6 +1706,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public List<Zone> Zones { get; private set; }
         public List<RegionBatch> SavedBatches { get; private set; }
         readonly bool editingOriginal;
+        readonly BrushSettings settings;
         Zone active;
         public HashSet<P> Cells { get { return active.Cells; } set { active.Cells = value; } }
         public XYZ ReferenceOrigin { get; private set; }
@@ -1414,13 +1717,29 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public bool AnchorEnabled { get; private set; }
         public double AnchorLength { get; private set; }
         public string LastDxfPath { get; private set; }
+        public string RequestedDxfPath { get; private set; }
         public bool ChoosingOtherMosaic { get; private set; }
+        public MosaicRebarScale SelectedScale { get; private set; }
         MosaicBrushSource mosaicSource;
-        bool dxfMode, fillMosaicOnLoad;
-        XYZ lastDxfSelectionPoint;
+        MosaicIndex dxfPreview;
+        MosaicRebarLayout rebarLayout;
+        HashSet<P> aboveScale = new HashSet<P>();
+        readonly F.Label anchorZone = new F.Label();
+        readonly F.Button scaleButton = new F.Button();
+        readonly F.Button clearScaleButton = new F.Button();
+        readonly F.Label scaleStepLabel = new F.Label();
+        readonly F.Label gridSizeLabel = new F.Label();
+        readonly F.Panel legendPanel = new F.Panel();
+        string lastLegendTip;
+        bool dxfMode, fillMosaicOnLoad, selectOnly = true;
+        Zone hoveredZone;
+        P hoverPoint;
+        P? layerCyclePoint;
+        F.Panel sidebar;
         readonly F.Label dxfPathLabel = new F.Label();
         readonly F.ToolTip dxfPathTip = new F.ToolTip();
         readonly F.Button dxfModeButton = new F.Button();
+        readonly F.Button selectModeButton = new F.Button();
         readonly F.Button simplifyZone = new F.Button();
         readonly F.Button deleteZone = new F.Button();
         List<Zone> outputPreview;
@@ -1456,7 +1775,9 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         }
         void UpdateHatchingPreview()
         {
-            toggleHatchingButton.Text = hatchingVisible ? "Скрыть штриховку [V]" : "Показать штриховку [V]";
+            toggleHatchingButton.Text = hatchingVisible ? "Скрыть" : "Показать";
+            dxfPathTip.SetToolTip(toggleHatchingButton, hatchingVisible ? "Скрыть штриховку [V]" : "Показать штриховку [V]");
+            if (!hatchingVisible) ShowHover(null, P.Empty);
             Opacity = hatchingVisible ? 0.65 : 0.34;
             Invalidate();
         }
@@ -1530,22 +1851,23 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             if (anchorInput.ContainsFocus)
             {
                 double value = (double)anchorInput.Value;
-                if (Math.Abs(value - AnchorLength) > 1e-9) ChangeAnchor();
+                if (Math.Abs(value - (active.AnchorOverrideMm ?? AnchorLength)) > 1e-9) ChangeAnchor();
             }
             ActiveControl = null; Focus();
         }
 
         public Editor(UIDocument ui, UIView window, XYZ reference, XYZ right, XYZ up, List<Zone> initialZones,
                       List<FilledRegionType> types, FilledRegionType selectedType,
-                      bool vertical, bool anchorEnabled, double anchorLength, string lastDxfPath, PlanHatchingPreview visibility)
+                      bool vertical, bool anchorEnabled, double anchorLength, string lastDxfPath, MosaicIndex preview,
+                      MosaicRebarScale scale, string requestedDxf, PlanHatchingPreview visibility, BrushSettings settings)
         {
             Zones = initialZones.Select(z => z.Clone()).ToList(); active = Zones[0]; ReferenceOrigin = reference;
             editingOriginal = Zones.Any(z => z.FromOriginal);
             this.ui = ui; this.window = window; this.right = right; this.up = up;
-            this.visibility = visibility;
+            this.visibility = visibility; this.settings = settings;
             this.types = types; SelectedType = selectedType;
             this.vertical = vertical; AnchorEnabled = anchorEnabled; AnchorLength = anchorLength;
-            LastDxfPath = lastDxfPath;
+            LastDxfPath = lastDxfPath; dxfPreview = preview; SelectedScale = scale; RequestedDxfPath = requestedDxf;
             ApplyPresetLineStyle = !editingOriginal;
             var r = window.GetWindowRectangle();
             if (r.Right <= r.Left || r.Bottom <= r.Top) throw new InvalidOperationException("Окно вида имеет нулевой размер.");
@@ -1553,7 +1875,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             AutoScaleMode = F.AutoScaleMode.None;
             Bounds = new D.Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
             ShowInTaskbar = false; TopMost = true; KeyPreview = true;
-            BackColor = D.Color.White; Cursor = F.Cursors.Cross;
+            BackColor = D.Color.White; Cursor = F.Cursors.Default;
             DoubleBuffered = true; ReadBounds();
             BuildSidebar();
             UpdateRepairDiagnostics(); Status(); UpdateType();
@@ -1564,7 +1886,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 if (panning)
                 {
                     if ((F.Control.MouseButtons & F.MouseButtons.Middle) != 0) Pan(e);
-                    else { panning = false; Capture = false; Cursor = F.Cursors.Cross; }
+                    else { panning = false; Capture = false; UpdateCanvasCursor(); }
                 }
                 else if (pendingStroke != null)
                 {
@@ -1581,8 +1903,10 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     if ((F.Control.MouseButtons & F.MouseButtons.Left) != 0) Stroke(e);
                     else EndStroke();
                 }
+                else if (!polygonMode) UpdateHover(e.Location);
             });
             MouseUp += (s, e) => Guard(() => Up(e));
+            MouseLeave += (s, e) => ShowHover(null, P.Empty);
         }
 
         F.Button AddButton(F.Control parent, string text, int y, Action action, F.Button button = null, int x = 8, int width = 272)
@@ -1602,13 +1926,13 @@ public class FilledRegionGridBrushCommand : IExternalCommand
 
         void BuildSidebar()
         {
-            var sidebar = new F.Panel
+            sidebar = new F.Panel
             {
-                Bounds = new D.Rectangle(12, 12, 310, Math.Max(0, Math.Min(560, ClientSize.Height - 24))),
+                Bounds = new D.Rectangle(12, 12, 310, Math.Max(0, Math.Min(675, ClientSize.Height - 24))),
                 BackColor = D.Color.WhiteSmoke,
                 Cursor = F.Cursors.Default
             };
-            var header = new F.Panel { Dock = F.DockStyle.Top, Height = 74 };
+            var header = new F.Panel { Dock = F.DockStyle.Top, Height = 206 };
             var footer = new F.Panel { Dock = F.DockStyle.Bottom, Height = 39 };
             var general = new F.TabPage("Общее");
             foreach (var page in new[] { zonesPage, cellsPage, general })
@@ -1626,9 +1950,33 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             status.TabStop = false;
             sidebar.Controls.AddRange(new F.Control[] { tools, status, footer, header });
             Controls.Add(sidebar);
+            sidebar.MouseEnter += (s, e) => ShowHover(null, P.Empty);
 
-            AddButton(header, "Заармировать плиту", 4, () => StartDxfMode(false, true), width: 294);
-            AddButton(header, "", 39, ToggleHatchingPreview, toggleHatchingButton, width: 294);
+            var anchorage = new F.Panel { Bounds = new D.Rectangle(8, 4, 294, 60), BackColor = D.Color.FromArgb(226, 240, 250) };
+            anchorZone.Bounds = new D.Rectangle(8, 3, 278, 20);
+            anchorZone.AutoEllipsis = true;
+            anchorCheck.Text = "Анкеровка";
+            anchorCheck.Font = new D.Font(anchorCheck.Font, D.FontStyle.Bold);
+            anchorCheck.Bounds = new D.Rectangle(8, 25, 111, 29);
+            anchorInput.Bounds = new D.Rectangle(121, 28, 91, 26);
+            anchorInput.Minimum = 0; anchorInput.Maximum = 100000; anchorInput.DecimalPlaces = 1; anchorInput.Increment = 50;
+            anchorage.Controls.AddRange(new F.Control[] { anchorZone, anchorCheck, anchorInput,
+                new F.Label { Text = "мм / сторона", Bounds = new D.Rectangle(217, 31, 73, 23) } });
+            header.Controls.Add(anchorage);
+            AddButton(header, "Выбрать шкалу…", 67, ChooseScale, scaleButton, width: 260);
+            AddButton(header, "×", 67, ClearScale, clearScaleButton, x: 271, width: 31);
+            dxfPathTip.SetToolTip(clearScaleButton, "Снять шкалу ЛИРА");
+            scaleStepLabel.Bounds = new D.Rectangle(10, 100, 291, 17);
+            scaleStepLabel.AutoEllipsis = true;
+            legendPanel.Bounds = new D.Rectangle(8, 117, 294, 48);
+            legendPanel.Paint += (s, e) => DrawLegends(e.Graphics);
+            legendPanel.MouseMove += (s, e) => UpdateLegendTip(e.Location);
+            legendPanel.MouseLeave += (s, e) => { lastLegendTip = null; dxfPathTip.SetToolTip(legendPanel, ""); };
+            header.Controls.AddRange(new F.Control[] { scaleStepLabel, legendPanel });
+            AddButton(header, "Заармировать", 169, () => StartDxfMode(false, true), width: 122);
+            AddButton(header, "Выбрать [S]", 169, SetSelectMode, selectModeButton, x: 135, width: 89);
+            AddButton(header, "", 169, ToggleHatchingPreview, toggleHatchingButton, x: 229, width: 73);
+            dxfPathTip.SetToolTip(selectModeButton, "Щелчок выбирает зону. Tab переключает вложенные слои под указателем.");
             var undo = AddButton(footer, "Отменить шаг", 4, Undo, width: 97);
             dxfPathTip.SetToolTip(undo, "Ctrl+Z");
             AddButton(footer, "Готово [Enter]", 4, Finish, x: 109, width: 94);
@@ -1641,8 +1989,8 @@ public class FilledRegionGridBrushCommand : IExternalCommand
 
             AddButton(zonesPage, "Создать зону по DXF [D]", 8, () => StartDxfMode(false), dxfModeButton);
             AddButton(zonesPage, "Замкнуть и заполнить", 43, PrepareFill);
-            AddButton(zonesPage, "Удалить зону", 78, DeleteActiveZone, deleteZone);
-            dxfPathTip.SetToolTip(deleteZone, "Щёлкните по зоне. Ctrl+Z возвращает удалённую зону.");
+            AddButton(zonesPage, "Удалить зону [Del]", 78, DeleteActiveZone, deleteZone);
+            dxfPathTip.SetToolTip(deleteZone, "Del удаляет выбранную зону. Ctrl+Z возвращает её.");
             AddSeparator(zonesPage, 115);
             AddButton(zonesPage, "Ортогональное упрощение контура", 122, ToggleContourSimplification, simplifyZone);
             dxfPathTip.SetToolTip(simplifyZone, "Выравнивает края группами до четырёх клеток и убирает одиночные выступы.");
@@ -1650,12 +1998,8 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             AddButton(zonesPage, "Заменить битые ячейки", 166, ReplaceBrokenCells, replaceBrokenButton);
             AddButton(zonesPage, "Принять эту зону", 201, () => { EndStroke(); TryRepairActive(true); UpdateRepairDiagnostics(); Status(); Invalidate(); }, repairButton);
 
-            general.Controls.Add(new F.Label { Text = "Сетка " + GridSize(vertical), Bounds = new D.Rectangle(10, 8, 272, 23) });
-            anchorCheck.Text = "Анкеровка"; anchorCheck.Bounds = new D.Rectangle(10, 36, 96, 28);
-            anchorInput.Bounds = new D.Rectangle(108, 36, 68, 28);
-            anchorInput.Minimum = 0; anchorInput.Maximum = 100000; anchorInput.DecimalPlaces = 1; anchorInput.Increment = 50;
-            general.Controls.AddRange(new F.Control[] { anchorCheck, anchorInput });
-            general.Controls.Add(new F.Label { Text = "мм", Bounds = new D.Rectangle(178, 40, 28, 24) });
+            gridSizeLabel.Bounds = new D.Rectangle(10, 8, 272, 23);
+            general.Controls.Add(gridSizeLabel);
             general.Controls.Add(new F.Label
             {
                 Text = vertical ? "↕ Вверх и вниз от основных клеток" : "↔ Влево и вправо от основных клеток",
@@ -1674,7 +2018,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             dxfPathLabel.AutoEllipsis = true;
             AddButton(general, "Сменить DXF…", 168, () => StartDxfMode(true), x: 166, width: 114);
             general.Controls.Add(dxfPathLabel);
-            UpdateDxfLabel();
+            UpdateDxfLabel(); UpdateScaleLegend();
         }
 
         void Guard(Action action)
@@ -1686,8 +2030,9 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         {
             if (drawModeButton != null)
             {
-                drawModeButton.BackColor = erase || polygonMode || dxfMode ? D.SystemColors.Control : D.Color.LightSkyBlue;
-                drawModeButton.UseVisualStyleBackColor = erase || polygonMode || dxfMode;
+                bool brush = !selectOnly && !erase && !polygonMode && !dxfMode;
+                drawModeButton.BackColor = brush ? D.Color.LightSkyBlue : D.SystemColors.Control;
+                drawModeButton.UseVisualStyleBackColor = !brush;
             }
             if (eraseModeButton != null)
             {
@@ -1696,17 +2041,290 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             }
             dxfModeButton.BackColor = dxfMode ? D.Color.LightSkyBlue : D.SystemColors.Control;
             dxfModeButton.UseVisualStyleBackColor = !dxfMode;
+            selectModeButton.BackColor = selectOnly ? D.Color.LightSkyBlue : D.SystemColors.Control;
+            selectModeButton.UseVisualStyleBackColor = !selectOnly;
+            UpdateCanvasCursor();
         }
+
+        void UpdateCanvasCursor() { Cursor = panning ? F.Cursors.Hand : selectOnly ? F.Cursors.Default : F.Cursors.Cross; }
         void UpdateDxfLabel()
         {
             dxfPathLabel.Text = "DXF: " + (string.IsNullOrEmpty(LastDxfPath) ? "не выбран" : System.IO.Path.GetFileName(LastDxfPath));
             dxfPathTip.SetToolTip(dxfPathLabel, LastDxfPath ?? "Выберите DXF для заполнения по мозаике.");
         }
+
+        void ChooseScale()
+        {
+            MosaicRebarScale scale;
+            if (PickRebarScale(this, SelectedScale, out scale)) ApplyScale(scale);
+        }
+
+        void ClearScale() { ApplyScale(null); }
+
+        void ApplyScale(MosaicRebarScale scale)
+        {
+            EndStroke();
+            mosaicSource = null;
+            SelectedScale = scale;
+            rebarLayout = null;
+            aboveScale = new HashSet<P>();
+            if (dxfMode) SetSelectMode();
+            if (!HasGridGeometry()) BackgroundSpacingMm = scale == null ? settings.SpacingMm : scale.PitchMm;
+            settings.ScalePath = scale?.FilePath;
+            settings.Save();
+            UpdateScaleLegend();
+            string message = null;
+            if (ScalePitchDiffers)
+                message = CanRebuildGrid(LastDxfPath)
+                    ? "Шаг из шкалы применится, когда вы снова нажмёте «Заармировать»."
+                    : ScalePitchMessage();
+            Status(message); Invalidate();
+        }
+
+        bool ScalePitchDiffers
+        { get { return SelectedScale != null && Math.Abs(BackgroundSpacingMm - SelectedScale.PitchMm) > 1e-6; } }
+
+        bool HasGridGeometry()
+        { return polygon.Count > 0 || Zones.Any(z => z.FromOriginal || z.Cells.Count > 0); }
+
+        bool CanRebuildGrid(string path)
+        {
+            return !string.IsNullOrEmpty(path) && polygon.Count == 0 && Zones.All(z => !z.FromOriginal &&
+                (z.Cells.Count == 0 || z.AutomaticDxf && !z.UserEdited && !z.AnchorEdited && !z.Simplified &&
+                    string.Equals(z.DxfSourcePath, path, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        string ScalePitchMessage()
+        {
+            return "Шаг существующей раскладки — " + BackgroundSpacingMm.ToString("0.#") +
+                " мм, шаг шкалы — " + SelectedScale.PitchMm + " мм. Для другого шага откройте новую раскладку.";
+        }
+
+        void UpdateScaleLegend()
+        {
+            scaleButton.Text = SelectedScale == null ? "Выбрать шкалу…" : System.IO.Path.GetFileName(SelectedScale.FilePath);
+            dxfPathTip.SetToolTip(scaleButton, SelectedScale == null ? "Загрузить шкалу из ЛИРА-САПР" : SelectedScale.FilePath);
+            clearScaleButton.Enabled = SelectedScale != null;
+            gridSizeLabel.Text = "Сетка " + GridSize(vertical);
+            scaleStepLabel.Text = ScalePitchDiffers ?
+                "Сетка " + BackgroundSpacingMm.ToString("0.#") + " мм  ·  ЛИРА " + SelectedScale.PitchMm + " мм" :
+                "Шаг фоновой арматуры " + BackgroundSpacingMm.ToString("0.#") + " мм";
+            legendPanel.Invalidate();
+        }
+
+        sealed class LegendRange
+        {
+            public decimal From, To;
+            public int Rgb;
+            public string Caption;
+        }
+
+        LegendRange[] LegendRanges(bool shk)
+        {
+            if (shk)
+                return SelectedScale == null ? new LegendRange[0] : SelectedScale.Intervals.Select(b =>
+                    new LegendRange { From = b.From, To = b.To, Rgb = b.Rgb, Caption = b.Caption }).ToArray();
+            return dxfPreview == null ? new LegendRange[0] : dxfPreview.Palette.Bands.Select(b =>
+                new LegendRange { From = b.From, To = b.To, Rgb = b.Rgb }).ToArray();
+        }
+
+        void DrawLegends(D.Graphics graphics)
+        {
+            foreach (bool shk in new[] { false, true })
+            {
+                int y = shk ? 24 : 0;
+                var bands = LegendRanges(shk);
+                graphics.DrawString(shk ? "ЛИРА" : "DXF", D.SystemFonts.MessageBoxFont, D.Brushes.DimGray, 2, y + 3);
+                if (bands.Length == 0)
+                {
+                    string message = shk ? "Дополнительная шкала не выбрана" :
+                        LastDxfPath == null ? "Выберите исходный DXF" : "Шкала в DXF недоступна";
+                    graphics.DrawString(message, D.SystemFonts.MessageBoxFont, D.Brushes.DimGray, 39, y + 3);
+                    continue;
+                }
+                for (int i = 0; i < bands.Length; i++)
+                {
+                    int left = 39 + i * 253 / bands.Length, rightEdge = 39 + (i + 1) * 253 / bands.Length;
+                    using (var color = new D.SolidBrush(D.Color.FromArgb(bands[i].Rgb | unchecked((int)0xff000000))))
+                        graphics.FillRectangle(color, left, y + 2, rightEdge - left, 6);
+                    if (rightEdge - left >= 26)
+                        graphics.DrawString(bands[i].From.ToString("0.##"), D.SystemFonts.MessageBoxFont, D.Brushes.DimGray, left, y + 8);
+                    if (i == bands.Length - 1 && rightEdge - left >= 44)
+                    {
+                        var text = bands[i].To.ToString("0.##");
+                        float width = graphics.MeasureString(text, D.SystemFonts.MessageBoxFont).Width;
+                        graphics.DrawString(text, D.SystemFonts.MessageBoxFont, D.Brushes.DimGray, rightEdge - width, y + 8);
+                    }
+                }
+            }
+        }
+
+        void UpdateLegendTip(P point)
+        {
+            var bands = LegendRanges(point.Y >= 24);
+            if (bands.Length == 0 || point.X < 39 || point.X >= 292) return;
+            var band = bands[(point.X - 39) * bands.Length / 253];
+            string tip = band.From.ToString("0.###") + " – " + band.To.ToString("0.###") +
+                (string.IsNullOrEmpty(band.Caption) ? "" : "\n" + band.Caption);
+            if (tip == lastLegendTip) return;
+            lastLegendTip = tip;
+            dxfPathTip.SetToolTip(legendPanel, tip);
+        }
+
+        bool AskCommonAnchor(out double length)
+        {
+            length = AnchorLength;
+            using (var form = new F.Form { Text = "Анкеровка всей плиты", FormBorderStyle = F.FormBorderStyle.FixedDialog,
+                StartPosition = F.FormStartPosition.CenterParent, ClientSize = new D.Size(365, 115),
+                MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false })
+            {
+                var label = new F.Label { Text = "Длина анкеровки всех зон, мм с каждой стороны",
+                    Bounds = new D.Rectangle(12, 10, 341, 22) };
+                var input = new F.NumericUpDown { Minimum = 0, Maximum = 100000, DecimalPlaces = 1, Increment = 50,
+                    Value = AnchorEnabled ? (decimal)AnchorLength : 0, Bounds = new D.Rectangle(12, 36, 118, 24) };
+                var ok = new F.Button { Text = "Применить", DialogResult = F.DialogResult.OK, Bounds = new D.Rectangle(174, 74, 83, 28) };
+                var cancel = new F.Button { Text = "Отмена", DialogResult = F.DialogResult.Cancel, Bounds = new D.Rectangle(264, 74, 89, 28) };
+                form.Controls.AddRange(new F.Control[] { label, input, ok, cancel });
+                form.AcceptButton = ok; form.CancelButton = cancel;
+                form.ActiveControl = input;
+                if (form.ShowDialog(this) != F.DialogResult.OK) return false;
+                length = (double)input.Value;
+                return true;
+            }
+        }
+
+        decimal ReadConcreteClass()
+        {
+            Document doc = ui.Document;
+            var floors = new FilteredElementCollector(doc, ui.ActiveView.Id).OfClass(typeof(Floor)).Cast<Floor>()
+                .Where(floor => floor.Category != null &&
+                    (floor.Category.Id.IntegerValue == (int)BuiltInCategory.OST_Floors ||
+                     floor.Category.Id.IntegerValue == (int)BuiltInCategory.OST_StructuralFoundation)).ToList();
+            if (floors.Count == 0)
+                throw new InvalidOperationException("На активном виде не найдены плиты перекрытий или фундаментные плиты.");
+            var materialIds = new HashSet<ElementId>();
+            var checkedTypes = new HashSet<ElementId>();
+            foreach (var floor in floors)
+            {
+                ElementId typeId = floor.GetTypeId();
+                if (!checkedTypes.Add(typeId)) continue;
+                var floorType = doc.GetElement(typeId) as FloorType;
+                var structure = floorType == null ? null : floorType.GetCompoundStructure();
+                var layers = structure == null ? new List<CompoundStructureLayer>() :
+                    structure.GetLayers().Where(layer => layer.Function == MaterialFunctionAssignment.Structure).ToList();
+                if (layers.Count == 0)
+                    throw new InvalidOperationException("Не удалось определить класс бетона в типе «" +
+                        (floorType == null ? floor.Name : floorType.Name) + "».");
+                foreach (var layer in layers) materialIds.Add(layer.MaterialId);
+            }
+            var classes = new HashSet<decimal>();
+            foreach (var id in materialIds)
+            {
+                var material = doc.GetElement(id) as Material;
+                var concrete = RebarAnchorage.ConcreteClass(material == null ? null : material.Name);
+                if (!concrete.HasValue)
+                    throw new InvalidOperationException("Не удалось определить класс бетона" +
+                        (material == null ? "." : " в материале «" + material.Name + "»."));
+                classes.Add(concrete.Value);
+            }
+            if (classes.Count != 1)
+                throw new InvalidOperationException("На активном виде найдены плиты с разными классами бетона. " +
+                    "Для автозаполнения по одной мозаике нужен один класс бетона.");
+            return classes.First();
+        }
+
+        void PaintRebarLayout(MosaicFillGrid.FillSelection clicked)
+        {
+            try
+            {
+                var scale = mosaicSource.Scale;
+                var start = MosaicOrigin();
+                bool changePitch = ScalePitchDiffers;
+                if (changePitch && (clicked != null || !CanRebuildGrid(mosaicSource.FilePath) ||
+                    Zones.Any(z => z.Cells.Count > 0 && z.Origin.DistanceTo(start) >= 1e-6)))
+                    throw new InvalidOperationException(ScalePitchMessage());
+
+                decimal concrete = ReadConcreteClass();
+                double transverse = scale.PitchMm / 304.8;
+                if (rebarLayout == null || changePitch)
+                    rebarLayout = MosaicRebarLayout.Calculate(mosaicSource.Grid, scale, vertical,
+                        vertical ? transverse : Step, vertical ? Step : transverse);
+                var recipe = clicked == null ? null : scale.WorkingIntervals[clicked.ClickedBand.Number - 1].Diameters;
+                var old = MosaicDrafts(start);
+                var remove = clicked == null ? old.Where(z => z.AutomaticDxf).ToList() : new List<Zone>();
+                var add = new List<Zone>();
+                Zone selection = null;
+                foreach (var item in rebarLayout.Layers)
+                {
+                    if (recipe != null && (recipe.Length > 0 && item.Number > recipe.Length ||
+                        !item.Selection.Component.Contains(clicked.Seed))) continue;
+                    var style = mosaicSource.Styles.First(s => s.Number == item.Number && s.Diameter == item.Diameter);
+                    var prior = changePitch ? null : old.FirstOrDefault(z => z.DxfStyle.Name == style.Name && z.DxfSelection != null &&
+                        z.DxfSelection.Component.Contains(item.Selection.Seed));
+                    double length = prior != null && prior.AnchorEdited ? prior.AnchorOverrideMm.Value :
+                        RebarAnchorage.ForDiameter(concrete, item.Diameter);
+                    if (prior != null && (!prior.AutomaticDxf || prior.Cells.SetEquals(item.Cells) && prior.AnchorOverrideMm == length))
+                    {
+                        remove.Remove(prior);
+                        selection = prior;
+                        continue;
+                    }
+                    var draft = new Zone { Origin = start, DxfSourcePath = mosaicSource.FilePath, DxfStyle = style,
+                        DxfSelection = item.Selection, Cells = new HashSet<P>(item.Cells), AutomaticDxf = clicked == null,
+                        Prepared = true, Simplified = prior != null && prior.Simplified,
+                        AnchorOverrideMm = length, AnchorEdited = prior != null && prior.AnchorEdited };
+                    add.Add(draft);
+                    selection = draft;
+                }
+                if (changePitch || add.Count > 0 || remove.Count > 0 || !aboveScale.SetEquals(rebarLayout.AboveScale))
+                {
+                    Remember();
+                    if (changePitch)
+                    {
+                        BackgroundSpacingMm = scale.PitchMm;
+                        UpdateScaleLegend();
+                    }
+                    Zones.RemoveAll(remove.Contains);
+                    Zones.AddRange(add);
+                    if (Zones.Count == 0) Zones.Add(new Zone { Origin = ReferenceOrigin });
+                }
+                aboveScale = rebarLayout.AboveScale;
+                active = selection ?? (Zones.Contains(active) ? active : Zones[0]);
+                ReadBounds(); UpdateRepairDiagnostics(); UpdateType(); Invalidate();
+                Status((clicked == null ? "Зон по шкале ЛИРА: " + (old.Count - remove.Count + add.Count) :
+                    selection == null ? "На этом участке нет рассчитанной зоны." : ZoneLabel(selection)) +
+                    (aboveScale.Count == 0 ? "" : "\nРозовым выделены участки свыше шкалы.") +
+                    (mosaicSource.Grid.Resampled ? "\nНеровная сетка DXF приведена к сетке 300 мм по максимуму интенсивности." : ""));
+            }
+            catch (InvalidOperationException ex)
+            {
+                F.MessageBox.Show(this, ex.Message, "Армирование по DXF", F.MessageBoxButtons.OK, F.MessageBoxIcon.Error);
+            }
+        }
         void StartDxfMode(bool chooseOther, bool fillSlab = false)
         {
-            EndStroke(); CancelPolygon(); polygonMode = false; erase = false;
-            if (!chooseOther) tools.SelectedTab = zonesPage;
-            lastDxfSelectionPoint = null;
+            EndStroke(); CancelPolygon();
+            if (!chooseOther && ScalePitchDiffers)
+            {
+                if (!HasGridGeometry())
+                {
+                    BackgroundSpacingMm = SelectedScale.PitchMm;
+                    rebarLayout = null;
+                    UpdateScaleLegend();
+                }
+                else if (!fillSlab || !CanRebuildGrid(LastDxfPath))
+                {
+                    Status(ScalePitchMessage(), false);
+                    return;
+                }
+            }
+            if (!chooseOther)
+            {
+                polygonMode = false; erase = false; selectOnly = fillSlab; dxfMode = !fillSlab;
+                tools.SelectedTab = zonesPage;
+                UpdateCanvasCursor();
+            }
+            ShowHover(null, P.Empty);
             if (mosaicSource == null || chooseOther)
             {
                 ChoosingOtherMosaic = chooseOther;
@@ -1714,7 +2332,6 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 DialogResult = F.DialogResult.Retry;
                 return;
             }
-            dxfMode = true;
             if (fillSlab) PaintSlab();
             else Status();
             FocusCanvas();
@@ -1722,16 +2339,37 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         public void SetMosaicSource(MosaicBrushSource source)
         {
             mosaicSource = source;
+            rebarLayout = null;
+            aboveScale = new HashSet<P>();
             LastDxfPath = source.FilePath;
-            dxfMode = true;
-            UpdateDxfLabel(); UpdateType(); Status();
+            RequestedDxfPath = null;
+            UpdateDxfLabel(); UpdateScaleLegend(); UpdateType(); Status();
             if (fillMosaicOnLoad)
             {
                 fillMosaicOnLoad = false;
                 PaintSlab();
             }
         }
-        public void RefreshViewport() { ReadBounds(); Invalidate(); }
+
+        public MosaicIndex ReadDxf(string path)
+        {
+            if (!ChoosingOtherMosaic && dxfPreview != null && string.Equals(path, LastDxfPath, StringComparison.OrdinalIgnoreCase))
+                return dxfPreview;
+
+            var preview = MosaicIndex.LoadForFill(path);
+            LastDxfPath = path;
+            dxfPreview = preview;
+            mosaicSource = null;
+            rebarLayout = null;
+            aboveScale = new HashSet<P>();
+            UpdateDxfLabel(); UpdateScaleLegend();
+            return preview;
+        }
+        public void RefreshViewport()
+        {
+            if (dxfMode && mosaicSource == null) SetSelectMode();
+            ReadBounds(); Invalidate();
+        }
 
         XYZ MosaicOrigin()
         { return ReferenceOrigin + right.Multiply(mosaicSource.Grid.Origin.X) + up.Multiply(mosaicSource.Grid.Origin.Y); }
@@ -1739,14 +2377,21 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         List<Zone> MosaicZones(XYZ start, string key)
         { return Zones.Where(z => z.DxfStyle != null && z.DxfStyle.Key == key && z.Origin.DistanceTo(start) < 1e-6).ToList(); }
 
+        List<Zone> MosaicDrafts(XYZ start)
+        {
+            return Zones.Where(z => z.DxfStyle != null && z.Origin.DistanceTo(start) < 1e-6 &&
+                string.Equals(z.DxfSourcePath, mosaicSource.FilePath, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+
         void PaintMosaic(F.MouseEventArgs e)
         {
-            lastDxfSelectionPoint = null;
+            ShowHover(null, P.Empty);
             XYZ delta = WorldAt(e) - ReferenceOrigin;
             var input = mosaicSource.Grid.Select(new DxfPoint(delta.DotProduct(right), delta.DotProduct(up)), vertical);
             if (!input.Found) { Status("В этой точке ячейки DXF нет."); return; }
             if (input.ClickedBand == null) { Status("У ячейки не найден диапазон интенсивности."); return; }
             if (input.ClickedBand.Number == 1) { Status("Слой 1 — фоновое армирование."); return; }
+            if (mosaicSource.Scale != null) { PaintRebarLayout(input); return; }
             HashSet<P> painted;
             try { painted = MosaicFillGrid.ToBrushCells(input, CellX(vertical), CellY(vertical)); }
             catch (InvalidOperationException ex) { Status(ex.Message); return; }
@@ -1773,10 +2418,11 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             Remember();
             if (zone == null)
             {
-                zone = new Zone { Origin = start, DxfStyle = style, DxfSelection = input, Prepared = true };
+                zone = new Zone { Origin = start, DxfStyle = style, DxfSelection = input, Prepared = true, DxfSourcePath = mosaicSource.FilePath };
                 Zones.Add(zone);
             }
             zone.Cells.UnionWith(painted);
+            zone.ExactCells?.UnionWith(painted);
             zone.AutomaticDxf = false;
             zone.UserEdited = true;
             active = zone;
@@ -1797,11 +2443,13 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     return;
                 }
             }
+            if (mosaicSource.Scale != null) { PaintRebarLayout(null); return; }
+            double commonAnchor;
+            if (!AskCommonAnchor(out commonAnchor)) { Status("Автозаполнение отменено.", false); return; }
             var start = MosaicOrigin();
             var styles = mosaicSource.Styles.ToDictionary(style => style.Number);
-            var related = MosaicZones(start, mosaicSource.Styles[0].Key);
-            var previous = related.Where(z => z.AutomaticDxf).ToList();
-            var manual = related.Where(z => !z.AutomaticDxf).ToList();
+            var previous = MosaicDrafts(start).Where(z => z.AutomaticDxf).ToList();
+            var manual = MosaicZones(start, mosaicSource.Styles[0].Key).Where(z => !z.AutomaticDxf).ToList();
             var generated = new List<Zone>();
             Zone replacement = null;
             long total = 0;
@@ -1820,11 +2468,12 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     if (total > MosaicFillGrid.MaxBrushCells)
                         throw new InvalidOperationException("Во всех слоях больше 250 000 клеток сетки кисти.");
 
-                    var prior = previous.FirstOrDefault(z => z.DxfStyle.Number == number && selection.Component.Contains(z.DxfSelection.Seed));
-                    var zone = prior != null && prior.Cells.SetEquals(cells) && prior.DxfSelection.Component.SetEquals(selection.Component)
+                    var prior = previous.FirstOrDefault(z => z.DxfStyle.Key == styles[number].Key &&
+                        z.DxfStyle.Number == number && selection.Component.Contains(z.DxfSelection.Seed));
+                    var zone = prior != null && prior.AnchorOverrideMm == commonAnchor && prior.Cells.SetEquals(cells) && prior.DxfSelection.Component.SetEquals(selection.Component)
                         ? prior : new Zone { Origin = start, DxfStyle = styles[number], DxfSelection = selection, Cells = cells,
                             Simplified = prior != null && prior.Simplified,
-                            AutomaticDxf = true, Prepared = true };
+                            AutomaticDxf = true, Prepared = true, AnchorOverrideMm = commonAnchor, DxfSourcePath = mosaicSource.FilePath };
                     generated.Add(zone);
                     if (prior == active) replacement = zone;
                 }
@@ -1833,10 +2482,11 @@ public class FilledRegionGridBrushCommand : IExternalCommand
 
             var retired = new HashSet<Zone>(previous.Except(generated));
             var added = generated.Except(previous).ToList();
-            bool changed = added.Count > 0 || retired.Count > 0;
+            bool changed = added.Count > 0 || retired.Count > 0 || AnchorEnabled != (commonAnchor > 0);
             if (changed)
             {
                 Remember();
+                AnchorEnabled = commonAnchor > 0;
                 Zones.RemoveAll(retired.Contains);
                 Zones.AddRange(added);
                 active = replacement ?? generated.OrderBy(z => z.DxfStyle.Number).FirstOrDefault() ?? Zones[0];
@@ -1868,42 +2518,95 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             }
         }
 
-        bool TrySelectPreviewZone(F.MouseEventArgs e, bool savedOnly = false)
+        List<Zone> ZonesAt(P position, bool savedOnly)
         {
-            XYZ point = WorldAt(e);
-            List<Zone> visible;
-            try { visible = OutputZones(); }
-            catch (InvalidOperationException ex) { Status(ex.Message, false); return true; }
-            var choices = visible.Where(z => z.FromOriginal || (!savedOnly && z.Draft != null)).Reverse().Where(z =>
+            if (!hatchingVisible || !IsCanvasPoint(position)) return new List<Zone>();
+            XYZ point = WorldAt(position);
+            double stepX = CellX(vertical), stepY = CellY(vertical);
+            var core = new List<Zone>();
+            var extension = new List<Zone>();
+            foreach (var zone in OutputZones().AsEnumerable().Reverse())
             {
-                XYZ offset = point - z.Origin;
-                return z.Cells.Contains(new P((int)Math.Floor(offset.DotProduct(right) / CellX(vertical)),
-                    (int)Math.Floor(offset.DotProduct(up) / CellY(vertical))));
-            }).Select(z => z.Draft ?? z).ToList();
+                if (savedOnly && !zone.FromOriginal || zone.Cells.Count == 0) continue;
+                XYZ offset = point - zone.Origin;
+                double x = offset.DotProduct(right), y = offset.DotProduct(up);
+                var cell = new P((int)Math.Floor(x / stepX), (int)Math.Floor(y / stepY));
+                var draft = zone.Draft ?? zone;
+                if (zone.Cells.Contains(cell)) core.Add(draft);
+                else if (!savedOnly && AnchorFor(zone) > 0)
+                {
+                    int row = vertical ? cell.X : cell.Y;
+                    long distance = Tick(vertical ? y : x);
+                    if (AnchorRuns(zone).Any(run => run.Row == row && run.A <= distance && distance < run.B))
+                        extension.Add(draft);
+                }
+            }
+            core.AddRange(extension);
+            return core;
+        }
+
+        bool IsCanvasPoint(P point)
+        { return ClientRectangle.Contains(point) && !sidebar.Bounds.Contains(point); }
+
+        List<AxisRun> AnchorRuns(Zone zone)
+        { return zone.PreviewRuns ?? (zone.PreviewRuns = Expand(zone.Cells, AnchorFor(zone), vertical)); }
+
+        void UpdateHover(P position)
+        {
+            List<Zone> choices;
+            try { choices = ZonesAt(position, false); }
+            catch (InvalidOperationException) { ShowHover(null, position); return; }
+            if (layerCyclePoint.HasValue && Math.Abs(position.X - layerCyclePoint.Value.X) <= 4 &&
+                Math.Abs(position.Y - layerCyclePoint.Value.Y) <= 4 && choices.Contains(hoveredZone)) return;
+            layerCyclePoint = null;
+            ShowHover(choices.FirstOrDefault(), position);
+        }
+
+        void ShowHover(Zone zone, P position)
+        {
+            if (zone == null) layerCyclePoint = null;
+            if (hoveredZone == zone) return;
+            hoveredZone = zone;
+            hoverPoint = position;
+            Invalidate();
+        }
+
+        bool TrySelectPreviewZone(P position, bool savedOnly = false, bool cycle = false)
+        {
+            List<Zone> choices;
+            try { choices = ZonesAt(position, savedOnly); }
+            catch (InvalidOperationException ex) { Status(ex.Message, false); return true; }
             if (choices.Count == 0) return false;
-            double clickTolerance = 4 * Math.Max((u1 - u0) / ClientSize.Width, (v1 - v0) / ClientSize.Height);
-            bool repeated = lastDxfSelectionPoint != null && lastDxfSelectionPoint.DistanceTo(point) <= clickTolerance;
-            int index = repeated ? choices.IndexOf(active) : -1;
-            active = choices[(index + 1) % choices.Count];
-            lastDxfSelectionPoint = point;
+            int index = choices.IndexOf(hoveredZone);
+            if (cycle) index = (index + 1) % choices.Count;
+            active = choices[Math.Max(0, index)];
+            layerCyclePoint = position;
+            ShowHover(active, position);
             ReadBounds(); UpdateRepairDiagnostics(); UpdateType();
-            Status(ZoneLabel(active) + (choices.Count > 1 ? "\nПовторный щелчок — выбрать следующую зону." : ""), false);
+            Status(ZoneLabel(active) + (choices.Count > 1 ? "\nTab — следующий слой под указателем." : ""), false);
+            Invalidate();
             return true;
         }
 
         bool CanSimplifyActiveZone()
-        { return polygon.Count == 0 && !active.Repair && (active.DxfStyle != null || active.Cells.Count > 0); }
+        { return polygon.Count == 0 && !active.Repair && (active.Simplified || active.DxfStyle != null || active.Cells.Count > 0); }
 
         void ToggleContourSimplification()
         {
             if (!CanSimplifyActiveZone()) return;
             EndStroke(); Remember();
-            active.Simplified = !active.Simplified;
+            ToggleSimplification(active);
             Status(); Invalidate();
         }
 
         string ZoneLabel(Zone zone)
-        { return zone.DxfStyle == null ? "Зона " + (Zones.IndexOf(zone) + 1) : "Зона «" + zone.DxfStyle.Name + "»"; }
+        {
+            var style = DisplayedZone(zone).DxfStyle;
+            return style == null ? "Зона " + (Zones.IndexOf(zone) + 1) : "Зона «" + style.Caption + "»";
+        }
+
+        Zone DisplayedZone(Zone draft)
+        { return outputPreview?.FirstOrDefault(zone => (zone.Draft ?? zone) == draft) ?? draft; }
 
         bool CanDeleteActiveZone()
         { return polygon.Count == 0 && (active.FromOriginal || active.DxfStyle != null || active.Cells.Count > 0); }
@@ -1913,7 +2616,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             if (!CanDeleteActiveZone()) return;
             EndStroke(); Remember();
             string label = ZoneLabel(active);
-            lastDxfSelectionPoint = null;
+            ShowHover(null, P.Empty);
             int index = Zones.IndexOf(active);
             Zones.RemoveAt(index);
             if (Zones.Count == 0) Zones.Add(new Zone { Origin = ReferenceOrigin });
@@ -1925,7 +2628,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         {
             tools.SelectedTab = cellsPage;
             if (polygonMode) { Status(); return; }
-            EndStroke(); CancelPolygon(); polygonMode = true; erase = false; dxfMode = false;
+            EndStroke(); CancelPolygon(); polygonMode = true; erase = false; dxfMode = false; selectOnly = false;
             polygon.Clear(); polygonHover = null; Invalidate(); Status();
         }
         void CancelPolygon()
@@ -1993,11 +2696,13 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             if (added.Count == 0) { Status("Внутри контура нет центров клеток."); return false; }
             // Validate before changing the core; corner-only contact cannot form a Revit boundary.
             HashSet<P> combined = new HashSet<P>(Cells); combined.UnionWith(added);
-            try { AnchoredBoundaries(Expand(combined, AnchorEnabled ? AnchorLength : 0, vertical), vertical); }
+            try { AnchoredBoundaries(Expand(combined, AnchorFor(active), vertical), vertical); }
             catch (InvalidOperationException ex) { Status(ex.Message + " Ctrl+Z — изменить контур."); return false; }
             if (polygonStart != null) history.Add(polygonStart); else Remember();
             if (history.Count > 40) history.RemoveAt(0);
-            polygonStart = null; Cells = combined; active.UserEdited = true; active.AutomaticDxf = false;
+            polygonStart = null;
+            active.ExactCells?.UnionWith(added.Where(cell => !Cells.Contains(cell)));
+            Cells = combined; active.UserEdited = true; active.AutomaticDxf = false;
             partialCells.ExceptWith(added); problemCells.ExceptWith(added);
             polygon.Clear(); polygonHover = null; prepared = true;
             UpdateRepairDiagnostics(); Invalidate(); Status(); return true;
@@ -2008,7 +2713,14 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             {
                 outputPreview = null;
                 outputPreviewError = null;
+                foreach (var zone in Zones)
+                {
+                    zone.PreviewRuns = null;
+                    zone.PreviewExtensions = null;
+                }
+                ShowHover(null, P.Empty);
             }
+            SyncAnchorControls();
             UpdateToolButtons();
             simplifyZone.Text = active.Simplified ? "Вернуть точный контур" : "Ортогональное упрощение контура";
             simplifyZone.Enabled = CanSimplifyActiveZone();
@@ -2019,12 +2731,14 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 text = "Инструмент: МНОГОУГОЛЬНИК [F]\nВершин: " + polygon.Count
                     + "\nЛКМ — вершина на узле исходной сетки.\nПервая точка / Enter — заполнить.\nCtrl+Z — убрать вершину.\nEsc / ПКМ — сбросить контур.\nB — кисть; E — ластик.\nЗаполняются клетки с центром внутри.\nГотово — сохранить штриховку.";
             if (text == null && dxfMode)
-                text = "Щелчок — выбрать готовую зону или заполнить свободный участок.\nShift+щелчок — заполнить слой под готовой зоной.\n«Готово» — сохранить штриховки.";
+                text = "Щелчок — выбрать зону или заполнить свободный участок.\nTab — следующий слой. Shift+щелчок — заполнить по DXF.";
+            if (text == null && selectOnly)
+                text = "Щелчок — выбрать зону. Tab — следующий слой под указателем.";
             int index = types.FindIndex(t => t.Id.Equals(SelectedType.Id));
             string line = active.DxfStyle != null ? active.DxfStyle.Name : ApplyPresetLineStyle && index >= 0 ? PresetLineNames[index] : "исходная";
             string message = text ?? (erase ? "Инструмент: ЛАСТИК\n" : "Инструмент: КИСТЬ\n") + string.Format("Зона {0}/{1}: {2}\nОсновных клеток: {3}\nЛиния: {4}\nАнкеровка: {5}\nК уточнению зон: {7}\n\n{6}",
                 Zones.IndexOf(active) + 1, Zones.Count, repairMode ? "уточнение формы" : "готова", Cells.Count, line,
-                AnchorEnabled ? AnchorLength.ToString("0.#") + " мм с двух сторон" : "выключена",
+                AnchorEnabled ? AnchorFor(active).ToString("0.#") + " мм с двух сторон" : "выключена",
                 repairMode ? "Оранжевый контур — исходная форма. Кисть / ластик правят основные клетки; тени пересчитываются. Примите эту зону после проверки."
                     : "Колёсико: масштаб / перемещение. Кисть всегда рисует основные клетки.", Zones.Count(z => z.Repair));
             status.Text = message.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
@@ -2034,15 +2748,8 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         {
             var projected = zone.Clone();
             projected.Draft = zone;
-            if (zone.Simplified)
-            {
-                double stepX = CellX(vertical), stepY = CellY(vertical);
-                var source = zone.DxfSelection;
-                // Drafts still matching their DXF calculation can be simplified directly on its 300 mm grid.
-                bool useDxf = source != null && zone.Cells.SetEquals(MosaicFillGrid.ToBrushCells(source, stepX, stepY));
-                var simplified = OrthogonalContourSimplification.Simplify(useDxf ? source.Cells : zone.Cells);
-                projected.Cells = useDxf ? MosaicFillGrid.ProjectSimplifiedCells(source, simplified, stepX, stepY) : simplified;
-            }
+            if (zone.Simplified && zone.ExactCells == null)
+                projected.Cells = SimplifiedCore(zone, vertical);
             foreach (var upper in upperLayers)
                 projected.Cells.UnionWith(upper.Cells);
             if (projected.Cells.Count > MosaicFillGrid.MaxBrushCells && (zone.Simplified || zone.DxfStyle != null))
@@ -2067,12 +2774,24 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     foreach (var zone in mosaic.OrderByDescending(z => z.DxfStyle.Number))
                     {
                         // Use the DXF component rather than contact introduced by rounding.
-                        var upperLayers = layers.Where(z => zone.DxfSelection != null && z.DxfStyle.Number > zone.DxfStyle.Number &&
+                        var upperLayers = layers.Where(z => zone.DxfStyle.Diameter == 0 && zone.DxfSelection != null && z.DxfStyle.Number > zone.DxfStyle.Number &&
                             z.DxfSelection != null && zone.DxfSelection.Component.Contains(z.DxfSelection.Seed));
                         var projected = ProjectZone(zone, upperLayers);
                         if (projected.Cells.Count > 0) layers.Add(projected);
                     }
                     result.AddRange(layers.OrderBy(z => z.DxfStyle.Number));
+                }
+                var mixed = result.Where(z => z.DxfStyle != null).GroupBy(z => new { z.DxfStyle.Key, z.DxfStyle.Number })
+                    .Where(group => group.Select(z => z.DxfStyle.Diameter).Distinct().Skip(1).Any()).SelectMany(group => group).ToList();
+                if (mixed.Count > 0)
+                {
+                    var adjusted = DxfBatches(mixed, ReferenceOrigin, right, up, vertical, AnchorLength, AnchorEnabled)
+                        .SelectMany(batch => batch.Zones).ToDictionary(zone => zone.Draft ?? zone);
+                    for (int i = 0; i < result.Count; i++)
+                    {
+                        Zone zone;
+                        if (adjusted.TryGetValue(result[i].Draft ?? result[i], out zone)) result[i] = zone;
+                    }
                 }
                 outputPreview = result;
                 return result;
@@ -2086,18 +2805,32 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         void SyncAnchorControls()
         {
             syncingAnchor = true;
-            anchorCheck.Checked = AnchorEnabled; anchorInput.Value = (decimal)AnchorLength;
+            var visible = DisplayedZone(active);
+            anchorZone.Text = active.Cells.Count == 0 && active.DxfStyle == null ? "Анкеровка по умолчанию" :
+                visible.DxfStyle == null ? "Зона " + (Zones.IndexOf(active) + 1) +
+                    (editingOriginal ? " · " + SelectedType.Name : "") : visible.DxfStyle.Caption;
+            anchorCheck.Checked = AnchorEnabled; anchorInput.Value = (decimal)(active.AnchorOverrideMm ?? AnchorLength);
             anchorInput.Enabled = AnchorEnabled;
+            dxfPathTip.SetToolTip(anchorInput, AnchorFor(visible) == AnchorFor(active)
+                ? "Анкеровка выбранной зоны с каждой стороны."
+                : "После объединения действует анкеровка " + AnchorFor(visible).ToString("0.#") + " мм.");
             syncingAnchor = false;
         }
         void ChangeAnchor()
         {
             if (syncingAnchor) return;
             EndStroke(); Remember();
-            AnchorEnabled = anchorCheck.Checked; AnchorLength = (double)anchorInput.Value;
+            AnchorEnabled = anchorCheck.Checked;
+            double value = (double)anchorInput.Value;
+            if (Math.Abs(value - (active.AnchorOverrideMm ?? AnchorLength)) > 1e-9)
+            {
+                if (active.Cells.Count == 0 && active.DxfStyle == null) AnchorLength = value;
+                else { active.AnchorOverrideMm = value; active.AnchorEdited = true; }
+            }
             anchorInput.Enabled = AnchorEnabled; Invalidate(); Status();
             UpdateRepairDiagnostics(); Status();
         }
+        double AnchorFor(Zone zone) { return AnchorEnabled ? zone.AnchorOverrideMm ?? AnchorLength : 0; }
         void UpdateRepairDiagnostics()
         {
             foreach (Zone zone in Zones)
@@ -2155,7 +2888,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             }
             try
             {
-                if (Cells.Count > 0) AnchoredBoundaries(Expand(Cells, AnchorEnabled ? AnchorLength : 0, vertical), vertical);
+                if (Cells.Count > 0) AnchoredBoundaries(Expand(Cells, AnchorFor(active), vertical), vertical);
             }
             catch (InvalidOperationException ex) { Status(ex.Message); return false; }
             Remember(); repairMode = false; partialCells.Clear(); problemCells.Clear();
@@ -2200,12 +2933,14 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         {
             history.Add(new Snapshot
             {
+                AboveScale = aboveScale,
                 Zones = Zones.Select(z => z.Clone()).ToList(),
                 ActiveIndex = Zones.IndexOf(active),
                 Type = SelectedType,
                 ApplyPresetLineStyle = ApplyPresetLineStyle,
                 AnchorEnabled = AnchorEnabled,
-                AnchorLength = AnchorLength
+                AnchorLength = AnchorLength,
+                SpacingMm = BackgroundSpacingMm
             });
             if (history.Count > 40) history.RemoveAt(0);
         }
@@ -2218,13 +2953,20 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 else { polygonHover = polygon[polygon.Count - 1]; Invalidate(); Status(); }
                 return;
             }
-            EndStroke(); panning = false; Capture = false; Cursor = F.Cursors.Cross;
+            EndStroke(); panning = false; Capture = false; UpdateCanvasCursor();
             if (history.Count > 0)
             {
                 Snapshot snapshot = history[history.Count - 1]; history.RemoveAt(history.Count - 1);
                 Zones = snapshot.Zones; active = Zones[Math.Min(snapshot.ActiveIndex, Zones.Count - 1)];
+                aboveScale = snapshot.AboveScale ?? new HashSet<P>();
                 SelectedType = snapshot.Type; ApplyPresetLineStyle = snapshot.ApplyPresetLineStyle;
                 AnchorEnabled = snapshot.AnchorEnabled; AnchorLength = snapshot.AnchorLength; SyncAnchorControls();
+                if (Math.Abs(BackgroundSpacingMm - snapshot.SpacingMm) > 1e-6)
+                {
+                    BackgroundSpacingMm = snapshot.SpacingMm;
+                    rebarLayout = null;
+                    UpdateScaleLegend();
+                }
                 first = last = null; ReadBounds(); UpdateRepairDiagnostics(); UpdateType(); Invalidate();
             }
             Status();
@@ -2232,10 +2974,17 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         void SetMode(bool value)
         {
             tools.SelectedTab = cellsPage;
-            if (erase == value && !polygonMode && !dxfMode) { Status(); return; }
+            if (!selectOnly && erase == value && !polygonMode && !dxfMode) { Status(); return; }
             CancelPolygon(); polygonMode = false; dxfMode = false;
             EndStroke();
-            erase = value; first = last = null; Status();
+            selectOnly = false; erase = value; first = last = null; Status();
+        }
+        void SetSelectMode()
+        {
+            EndStroke(); CancelPolygon();
+            polygonMode = false; dxfMode = false; erase = false; selectOnly = true;
+            tools.SelectedTab = zonesPage;
+            Status(null, false);
         }
         void PrepareFill()
         {
@@ -2244,9 +2993,12 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             if (Cells.Count == 0) return;
             Remember();
             // Close each continuous stroke independently; never connect separate strokes.
-            foreach (UV[] pair in closures) Cells.UnionWith(Trace(pair[1], pair[0]));
+            var outline = active.ExactCells == null ? Cells : new HashSet<P>(Cells);
+            foreach (UV[] pair in closures) outline.UnionWith(Trace(pair[1], pair[0]));
             closures.Clear();
-            Cells = Fill(Cells); prepared = true; first = last = null;
+            var filled = Fill(outline);
+            active.ExactCells?.UnionWith(filled.Where(cell => !Cells.Contains(cell)));
+            Cells = filled; prepared = true; first = last = null;
             active.UserEdited = true;
             active.AutomaticDxf = false;
             UpdateRepairDiagnostics(); Invalidate(); Status();
@@ -2259,12 +3011,20 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             try
             {
                 var output = OutputZones();
+                if (aboveScale.Count > 0 && mosaicSource != null && mosaicSource.AboveScaleStyle != null)
+                {
+                    output = new List<Zone>(output)
+                    {
+                        new Zone { Origin = MosaicOrigin(), Cells = aboveScale, AnchorOverrideMm = 0,
+                            DxfStyle = mosaicSource.AboveScaleStyle, Prepared = true }
+                    };
+                }
                 if (output.All(z => z.Cells.Count == 0) && (!editingOriginal || Zones.Any(z => z.FromOriginal)))
                 {
                     Status("Нарисуйте область."); return;
                 }
-                SavedBatches = PrepareBatches(output, ReferenceOrigin, right, up, vertical, AnchorEnabled ? AnchorLength : 0,
-                    ui.Document.Application.ShortCurveTolerance);
+                SavedBatches = PrepareBatches(output, ReferenceOrigin, right, up, vertical, AnchorLength,
+                    ui.Document.Application.ShortCurveTolerance, AnchorEnabled);
             }
             catch (Exception ex) { Status(ex.Message + "\nИсправьте клетки или отмените шаг."); return; }
             Accepted = true; Close();
@@ -2279,12 +3039,12 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             UV current = PointAt(e);
             if (first == null) first = current;
             List<P> segment = Trace(last ?? current, current).ToList();
-            if (erase) Cells.ExceptWith(segment);
-            else Cells.UnionWith(segment);
+            last = current;
+            if (!EditCore(active, segment, erase, vertical) && active.Simplified) return;
             active.UserEdited = true;
             active.AutomaticDxf = false;
             if (repairMode) { partialCells.ExceptWith(segment); problemCells.ExceptWith(segment); }
-            last = current; UpdateRepairDiagnostics(); Invalidate(); Status();
+            UpdateRepairDiagnostics(); Invalidate(); Status();
         }
         void EndStroke()
         {
@@ -2298,26 +3058,34 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             base.OnMouseCaptureChanged(e);
             if (!Capture)
             {
-                EndStroke(); panning = false; Cursor = F.Cursors.Cross;
+                EndStroke(); panning = false; UpdateCanvasCursor();
             }
         }
         XYZ WorldAt(F.MouseEventArgs e)
+        { return WorldAt(e.Location); }
+
+        XYZ WorldAt(P point)
         {
-            return origin + right.Multiply(u0 + e.X * (u1 - u0) / ClientSize.Width)
-                          + up.Multiply(v1 - e.Y * (v1 - v0) / ClientSize.Height);
+            return origin + right.Multiply(u0 + point.X * (u1 - u0) / ClientSize.Width)
+                          + up.Multiply(v1 - point.Y * (v1 - v0) / ClientSize.Height);
         }
         bool SelectZone(F.MouseEventArgs e)
         {
             XYZ world = WorldAt(e);
             if (Zones.Count == 1 && active.Cells.Count == 0) return true;
+            List<Zone> visible;
+            try { visible = OutputZones(); }
+            catch (InvalidOperationException ex) { Status(ex.Message, false); return false; }
+            if (Zones.Count == 1 && active.Simplified && visible.All(zone => zone.Cells.Count == 0)) return !erase;
             Zone chosen = null; double best = double.PositiveInfinity;
-            foreach (Zone zone in Zones.OrderBy(z => z == active ? 0 : 1))
+            foreach (Zone zone in visible.OrderBy(z => (z.Draft ?? z) == active ? 0 : 1))
             {
+                var draft = zone.Draft ?? zone;
                 XYZ d = world - zone.Origin;
                 double x = d.DotProduct(right), y = d.DotProduct(up);
                 P cell = new P((int)Math.Floor(x / CellX(vertical)), (int)Math.Floor(y / CellY(vertical)));
-                if (zone.Cells.Contains(cell)) { chosen = zone; best = 0; break; }
-                foreach (AxisRun r in Expand(zone.Cells, AnchorEnabled ? AnchorLength : 0, vertical))
+                if (zone.Cells.Contains(cell)) { chosen = draft; best = 0; break; }
+                foreach (AxisRun r in AnchorRuns(zone))
                 {
                     double left = vertical ? r.Row * TransverseStep : r.A / 304800.0;
                     double rightEdge = vertical ? (r.Row + 1) * TransverseStep : r.B / 304800.0;
@@ -2326,7 +3094,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                     double dx = Math.Max(left - x, Math.Max(0, x - rightEdge));
                     double dy = Math.Max(bottom - y, Math.Max(0, y - top));
                     double distance = dx * dx / (CellX(vertical) * CellX(vertical)) + dy * dy / (CellY(vertical) * CellY(vertical));
-                    if (distance < best) { best = distance; chosen = zone; }
+                    if (distance < best) { best = distance; chosen = draft; }
                 }
             }
             if (chosen == null || best > 0.36)
@@ -2347,20 +3115,22 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             }
             if (e.Button == F.MouseButtons.Middle)
             {
+                ShowHover(null, P.Empty);
                 FocusCanvas(); EndStroke(); panning = true; Capture = true; Cursor = F.Cursors.Hand;
                 panStart = e.Location; panBounds = new[] { u0, u1, v0, v1 };
             }
             else if (e.Button == F.MouseButtons.Left && !panning)
             {
                 FocusCanvas();
+                if (selectOnly) { TrySelectPreviewZone(e.Location); return; }
                 if (dxfMode)
                 {
-                    if ((ModifierKeys & F.Keys.Shift) != 0 || !TrySelectPreviewZone(e)) PaintMosaic(e);
+                    if ((ModifierKeys & F.Keys.Shift) != 0 || !TrySelectPreviewZone(e.Location)) PaintMosaic(e);
                     return;
                 }
                 if (polygonMode) { PolygonClick(e); return; }
                 EndStroke();
-                if (editingOriginal && !erase && TrySelectPreviewZone(e, true))
+                if (editingOriginal && !erase && TrySelectPreviewZone(e.Location, true))
                 {
                     pendingStroke = e; Capture = true; return;
                 }
@@ -2373,7 +3143,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
         void Up(F.MouseEventArgs e)
         {
             if (panning && e.Button == F.MouseButtons.Middle)
-            { Pan(e); panning = false; Capture = false; Cursor = F.Cursors.Cross; }
+            { Pan(e); panning = false; Capture = false; UpdateCanvasCursor(); }
             else if (e.Button == F.MouseButtons.Left && (drawing || pendingStroke != null))
             {
                 if (drawing) Stroke(e);
@@ -2399,6 +3169,7 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 origin + right.Multiply(left) + up.Multiply(bottom),
                 origin + right.Multiply(rightEdge) + up.Multiply(top));
             ReadBounds();
+            ShowHover(null, P.Empty);
             if (polygonMode)
             {
                 P cursor = PointToClient(F.Cursor.Position);
@@ -2416,6 +3187,22 @@ public class FilledRegionGridBrushCommand : IExternalCommand
             F.Keys modifiers = keyData & F.Keys.Modifiers;
             bool noCtrlAlt = (modifiers & (F.Keys.Control | F.Keys.Alt)) == F.Keys.None;
             if (noCtrlAlt && code == F.Keys.D) { Guard(() => StartDxfMode(false)); return true; }
+            if (modifiers == F.Keys.None && code == F.Keys.S)
+            {
+                if (!isRepeated) Guard(() => { FocusCanvas(); SetSelectMode(); });
+                return true;
+            }
+            if (modifiers == F.Keys.None && code == F.Keys.Tab && !anchorInput.ContainsFocus &&
+                !drawing && !panning && !polygonMode && hatchingVisible)
+            {
+                P pointer = PointToClient(F.Cursor.Position);
+                if (IsCanvasPoint(pointer))
+                {
+                    bool used = false;
+                    if (!isRepeated) Guard(() => used = TrySelectPreviewZone(pointer, cycle: true));
+                    if (used || isRepeated && hoveredZone != null) return true;
+                }
+            }
             if (modifiers == F.Keys.None && code == F.Keys.V)
             {
                 if (!isRepeated) Guard(ToggleHatchingPreview);
@@ -2438,8 +3225,14 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 {
                     Guard(FocusCanvas); return true;
                 }
-                // Preserve digits, caret arrows and the field's native Ctrl+Z.
+                // Preserve digits, Delete, caret arrows and the field's native Ctrl+Z.
                 return false;
+            }
+            if (code == F.Keys.Delete && modifiers == F.Keys.None)
+            {
+                if (!isRepeated && !drawing && !panning && pendingStroke == null)
+                    Guard(() => { DeleteActiveZone(); FocusCanvas(); });
+                return true;
             }
             Action action = null;
             if (code == F.Keys.Enter && modifiers == F.Keys.None) action = polygon.Count > 0 ? (Action)(() => CompletePolygon()) : Finish;
@@ -2472,23 +3265,15 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                 bool highlighted = zone == active || zone.Draft == active;
                 D.Color zoneColor = TypeColor(zone.DxfStyle);
                 double du = (zone.Origin - origin).DotProduct(right), dv = (zone.Origin - origin).DotProduct(up);
-                if (AnchorEnabled && AnchorLength > 0)
+                double anchorage = AnchorFor(zone);
+                if (anchorage > 0)
                     using (D.SolidBrush shadow = new D.SolidBrush(D.Color.FromArgb(205, 0, 210, 255)))
                     using (D.Pen outline = new D.Pen(D.Color.FromArgb(0, 85, 170), 2f))
                     {
                         outline.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
-                        foreach (AxisRun r in Expand(zone.Cells, AnchorLength, vertical))
-                        {
-                            double left = vertical ? r.Row * TransverseStep : r.A / 304800.0;
-                            double rightEdge = vertical ? (r.Row + 1) * TransverseStep : r.B / 304800.0;
-                            double bottom = vertical ? r.A / 304800.0 : r.Row * TransverseStep;
-                            double top = vertical ? r.B / 304800.0 : (r.Row + 1) * TransverseStep;
-                            float x = (float)((left + du - u0) * sx), y = (float)((v1 - top - dv) * sy);
-                            float w = (float)((rightEdge - left) * sx), h = (float)((top - bottom) * sy);
-                            e.Graphics.FillRectangle(shadow, x, y, w, h); e.Graphics.DrawRectangle(outline, x, y, w, h);
-                        }
+                        PaintAnchorRuns(e.Graphics, AnchorRuns(zone), shadow, outline, du, dv, sx, sy);
                     }
-                bool drawCellGrid = !zone.Simplified;
+                bool drawCellGrid = !zone.Simplified || highlighted && !selectOnly && !dxfMode && !polygonMode;
                 using (D.SolidBrush brush = new D.SolidBrush(zoneColor))
                 using (D.Pen pen = new D.Pen(highlighted ? D.Color.Navy : D.Color.DarkSlateGray, highlighted ? 2f : 1.5f))
                     foreach (P p in zone.Cells)
@@ -2532,16 +3317,93 @@ public class FilledRegionGridBrushCommand : IExternalCommand
                         D.SystemFonts.MessageBoxFont, D.Brushes.Black, x + 2, y + 1);
                 }
             }
-            var selected = visible.FirstOrDefault(z => (z.DxfStyle != null || z.Simplified) && (z == active || z.Draft == active));
-            if (selected != null) PaintZoneOutline(e.Graphics, selected, sx, sy);
+            DrawAboveScale(e.Graphics, sx, sy, cellWidth, cellHeight);
+            var selected = visible.FirstOrDefault(z => z == active || z.Draft == active);
+            if (selected != null)
+            {
+                if (AnchorFor(selected) > 0) PaintSelectedAnchorage(e.Graphics, selected, sx, sy);
+                if (selected.DxfStyle != null || selected.Simplified)
+                    PaintZoneOutline(e.Graphics, selected, sx, sy, D.Color.Navy, 2);
+            }
             PaintPolygon(e.Graphics);
+            if (hoveredZone != null && IsCanvasPoint(PointToClient(F.Cursor.Position)))
+            {
+                var hovered = visible.FirstOrDefault(zone => (zone.Draft ?? zone) == hoveredZone);
+                if (hovered != null) PaintHover(e.Graphics, hovered, sx, sy);
+            }
         }
 
-        void PaintZoneOutline(D.Graphics graphics, Zone zone, double sx, double sy)
+        void PaintAnchorRuns(D.Graphics graphics, IEnumerable<AxisRun> runs, D.Brush fill, D.Pen outline,
+            double du, double dv, double sx, double sy)
+        {
+            foreach (AxisRun run in runs)
+            {
+                double left = vertical ? run.Row * TransverseStep : run.A / 304800.0;
+                double rightEdge = vertical ? (run.Row + 1L) * TransverseStep : run.B / 304800.0;
+                double bottom = vertical ? run.A / 304800.0 : run.Row * TransverseStep;
+                double top = vertical ? run.B / 304800.0 : (run.Row + 1L) * TransverseStep;
+                float x = (float)((left + du - u0) * sx), y = (float)((v1 - top - dv) * sy);
+                float width = (float)((rightEdge - left) * sx), height = (float)((top - bottom) * sy);
+                graphics.FillRectangle(fill, x, y, width, height);
+                graphics.DrawRectangle(outline, x, y, width, height);
+            }
+        }
+
+        void PaintSelectedAnchorage(D.Graphics graphics, Zone zone, double sx, double sy)
+        {
+            var extensions = zone.PreviewExtensions ??
+                (zone.PreviewExtensions = AnchorageExtensions(AnchorRuns(zone), Expand(zone.Cells, 0, vertical)));
+            double du = (zone.Origin - origin).DotProduct(right), dv = (zone.Origin - origin).DotProduct(up);
+            using (var fill = new D.SolidBrush(D.Color.FromArgb(210, 255, 187, 59)))
+            using (var outline = new D.Pen(D.Color.FromArgb(119, 62, 0), 2.5f))
+            {
+                outline.DashStyle = System.Drawing.Drawing2D.DashStyle.Dash;
+                PaintAnchorRuns(graphics, extensions, fill, outline, du, dv, sx, sy);
+            }
+        }
+
+        void DrawAboveScale(D.Graphics graphics, double sx, double sy, float cellWidth, float cellHeight)
+        {
+            if (aboveScale.Count == 0 || mosaicSource == null) return;
+            XYZ offset = MosaicOrigin() - origin;
+            double du = offset.DotProduct(right), dv = offset.DotProduct(up);
+            int rgb = mosaicSource.AboveScaleStyle.Rgb;
+            using (var brush = new D.SolidBrush(D.Color.FromArgb(rgb | unchecked((int)0xb0000000))))
+                foreach (P cell in aboveScale)
+                    graphics.FillRectangle(brush, (float)((cell.X * CellX(vertical) + du - u0) * sx),
+                        (float)((v1 - (cell.Y + 1) * CellY(vertical) - dv) * sy), cellWidth, cellHeight);
+        }
+
+        void PaintHover(D.Graphics graphics, Zone zone, double sx, double sy)
+        {
+            PaintZoneOutline(graphics, zone, sx, sy, D.Color.FromArgb(24, 45, 67), 4);
+            PaintZoneOutline(graphics, zone, sx, sy, D.Color.White, 2);
+            string text;
+            if (zone.DxfStyle != null)
+                text = zone.DxfStyle.Diameter == 0 ? zone.DxfStyle.Caption :
+                    "Слой " + zone.DxfStyle.Number + "  ·  Ø" + zone.DxfStyle.Diameter;
+            else
+                text = (zone.FromOriginal ? MosaicBrushStyle.SavedCaption(SelectedType) : null) ?? ZoneLabel(zone.Draft ?? zone);
+            var font = D.SystemFonts.MessageBoxFont;
+            var size = graphics.MeasureString(text, font);
+            int width = (int)Math.Ceiling(size.Width) + 24, height = (int)Math.Ceiling(size.Height) + 10;
+            int left = hoverPoint.X + 16, top = hoverPoint.Y + 18;
+            if (left + width >= ClientSize.Width) left = hoverPoint.X - width - 8;
+            if (top + height >= ClientSize.Height) top = hoverPoint.Y - height - 8;
+            if (sidebar.Bounds.IntersectsWith(new D.Rectangle(left, top, width, height))) left = sidebar.Right + 6;
+            var box = new D.Rectangle(Math.Max(4, left), Math.Max(4, top), width, height);
+            graphics.FillRectangle(D.Brushes.White, box);
+            graphics.DrawRectangle(D.Pens.DarkSlateGray, box);
+            using (var color = new D.SolidBrush(TypeColor(zone.DxfStyle)))
+                graphics.FillRectangle(color, box.Left + 4, box.Top + 4, 7, height - 8);
+            graphics.DrawString(text, font, D.Brushes.Black, box.Left + 15, box.Top + 4);
+        }
+
+        void PaintZoneOutline(D.Graphics graphics, Zone zone, double sx, double sy, D.Color color, float lineWidth)
         {
             double du = (zone.Origin - origin).DotProduct(right), dv = (zone.Origin - origin).DotProduct(up);
             float width = (float)(CellX(vertical) * sx), height = (float)(CellY(vertical) * sy);
-            using (var pen = new D.Pen(D.Color.Navy, 2f))
+            using (var pen = new D.Pen(color, lineWidth))
                 foreach (P p in zone.Cells)
                 {
                     float left = (float)((p.X * CellX(vertical) + du - u0) * sx);
