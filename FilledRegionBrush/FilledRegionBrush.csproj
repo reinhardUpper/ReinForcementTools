@@ -56,10 +56,14 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="BrushApplication.cs" />
+    <Compile Include="SlabAreaCommand.cs" />
+    <Compile Include="SlabGeometry.cs" />
+    <Compile Include="SlabAreaSettings.cs" />
     <Compile Include="FilledRegionGridBrushCommand.cs" />
     <Compile Include="Mosaic\AverageMosaicCommand.cs" />
     <Compile Include="Mosaic\MosaicLineAnalysis.cs" />
     <Compile Include="Mosaic\MosaicLineEditor.cs" />
+    <Compile Include="Mosaic\PlanWindowMonitor.cs" />
     <Compile Include="Mosaic\MosaicPalette.cs" />
     <Compile Include="Mosaic\MosaicSource.cs" />
     <Compile Include="Mosaic\MosaicFillGrid.cs" />
@@ -70,6 +74,12 @@
     <Compile Include="Mosaic\RebarAnchorage.cs" />
     <EmbeddedResource Include="Resources\Brush16.png">
       <LogicalName>FilledRegionBrush.Resources.Brush16.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Average16.png">
+      <LogicalName>FilledRegionBrush.Resources.Average16.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Resources\Average32.png">
+      <LogicalName>FilledRegionBrush.Resources.Average32.png</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Include="Resources\Brush32.png">
       <LogicalName>FilledRegionBrush.Resources.Brush32.png</LogicalName>

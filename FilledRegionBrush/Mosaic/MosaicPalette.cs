@@ -11,7 +11,7 @@ namespace FilledRegionBrush.Mosaic
         private static readonly MosaicPalette Empty = new MosaicPalette(new Band[0]);
         private readonly Band[] bands;
 
-        private MosaicPalette(Band[] bands) { this.bands = bands; }
+        internal MosaicPalette(Band[] bands) { this.bands = bands; }
         public IReadOnlyList<Band> Bands { get { return bands; } }
 
         public int? ColorFor(decimal value)

@@ -180,6 +180,32 @@ try {
         throw '1200 mm must cover five 250 mm cells in either direction.'
     }
 
+    # The first column can have any of five offsets relative to the 250 mm grid.
+    foreach ($count in 4,6,7) {
+        $width = [Math]::Ceiling($count * 300.0 / 250)
+        foreach ($offset in -4..4) {
+            $row.Clear()
+            $column.Clear()
+            foreach ($i in $offset..($offset + $count - 1)) {
+                foreach ($j in 1..2) {
+                    $null = $row.Add([Drawing.Point]::new($i,$j))
+                    $null = $column.Add([Drawing.Point]::new($j,$i))
+                }
+            }
+            $across = $projectCells.Invoke($null, @($row, $brushStep, $step))
+            $along = $projectCells.Invoke($null, @($column, $step, $brushStep))
+            if ($across.Count -ne 2 * $width -or $along.Count -ne $across.Count) {
+                throw "Unexpected projection of $count source cells at column $offset."
+            }
+            foreach ($cell in $across) {
+                if ($cell.Y -notin 1,2 -or -not $along.Contains([Drawing.Point]::new($cell.Y,$cell.X))) {
+                    throw 'The projected rows changed height or diverged after transposition.'
+                }
+            }
+        }
+    }
+    'Two rows, 4/6/7 elements, nine offsets and both anchorage directions passed.'
+
     $onBoundary = [Collections.Generic.HashSet[Drawing.Point]]::new()
     $null = $onBoundary.Add([Drawing.Point]::new(5,-1))
     $covered = $projectCells.Invoke($null, @($onBoundary, $brushStep, $step))
@@ -194,6 +220,21 @@ try {
         throw 'Horizontal anchorage did not extend across the rotated row.'
     }
     'Synthetic mosaic: nested bands, threshold equality, no band promotion, widths 1, 2, 3 and 6, background, missing cell, rotation and 250 mm grid passed.'
+
+    # A wider edge element must not shift the interior lattice or spread a peak to adjacent cells.
+    $irregularIndex = $indexType.GetMethod('LoadForFill').Invoke($null, @([string]$path))
+    $irregularMap = [System.Management.Automation.LanguagePrimitives]::ConvertTo({ param($p)
+        $x = $xField.GetValue($p)
+        if ($x -eq 0) { $x = -0.115 }
+        New-Point ($x * $feet) ($yField.GetValue($p) * $feet)
+    }, $pointMap)
+    $palette = $indexType.GetProperty('Palette').GetValue($irregularIndex)
+    $bands = $palette.GetType().GetProperty('Bands').GetValue($palette)
+    $irregular = $gridType.GetMethod('Resample').Invoke($null, @($irregularIndex,$irregularMap,$bands))
+    $null = Assert-Row $irregular 0 3 3 1 2
+    $null = Assert-Row $irregular 22 3 0 0 0
+    $null = Assert-Row $irregular 22 2 2 2 3
+    'Irregular edge: single peak, rejected red band and four-cell mean passed.'
 
     $automatic = @($gridType.GetMethod('SelectAll').Invoke($grid, @($true)))
     $bandField = $selectionType.GetField('ClickedBand')

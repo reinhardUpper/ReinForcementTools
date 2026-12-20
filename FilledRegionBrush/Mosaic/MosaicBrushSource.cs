@@ -16,14 +16,16 @@ namespace FilledRegionBrush.Mosaic
         public readonly MosaicFillGrid Grid;
         public readonly IReadOnlyList<MosaicBrushStyle> Styles;
         public readonly MosaicRebarScale Scale;
+        public readonly MosaicLineProbe LineProbe;
         public MosaicBrushStyle AboveScaleStyle
         {
             get { return Scale == null ? null : new MosaicBrushStyle(Styles[0].Key, Styles[0].Group, Scale.Bands.Last(), -1); }
         }
         private MosaicBrushSource(string path, MosaicFillGrid grid, List<MosaicBrushStyle> styles,
-            MosaicRebarScale scale)
+            MosaicRebarScale scale, MosaicLineProbe lineProbe)
         {
             FilePath = path; Grid = grid; Styles = styles; Scale = scale;
+            LineProbe = lineProbe;
         }
 
         public static MosaicBrushSource Load(Document doc, string path, Transform transform, XYZ origin, XYZ right, XYZ up,
@@ -34,6 +36,7 @@ namespace FilledRegionBrush.Mosaic
                 throw new InvalidDataException("В DXF не удалось однозначно связать подписи интенсивности с ячейками.");
 
             MosaicFillGrid grid = null;
+            CoordinateMode gridUnits = null;
             foreach (var unit in CoordinateMode.Supported)
             {
                 double feetPerUnit = unit.FeetPerDxfUnit;
@@ -42,20 +45,23 @@ namespace FilledRegionBrush.Mosaic
                     var point = transform.OfPoint(new XYZ(p.X * feetPerUnit, p.Y * feetPerUnit, 0)) - origin;
                     return new DxfPoint(point.DotProduct(right), point.DotProduct(up));
                 };
-                var candidate = scale == null ? MosaicFillGrid.TryCreate(mosaic, candidateProjection) :
-                    MosaicFillGrid.CreateWithBands(mosaic, candidateProjection, scale.Bands, true) ??
-                    MosaicFillGrid.Resample(mosaic, candidateProjection, scale.Bands);
+                var bands = scale == null ? mosaic.Palette.Bands : scale.Bands;
+                var candidate = MosaicFillGrid.CreateWithBands(mosaic, candidateProjection, bands, scale != null) ??
+                    MosaicFillGrid.Resample(mosaic, candidateProjection, bands);
                 if (candidate == null) continue;
                 if (grid != null) throw new InvalidDataException("Масштаб подложки определился неоднозначно.");
                 grid = candidate;
+                gridUnits = unit;
             }
             if (grid == null)
                 throw new InvalidDataException("Не найдена сетка DXF 300 × 300 мм, параллельная осям плана. Проверьте масштаб и поворот подложки.");
 
-            return Build(doc, path, mosaic, grid, scale, reserved);
+            var styles = CreateStyles(doc, path, mosaic, scale, reserved);
+            if (styles.Count == 0) throw new InvalidDataException("В шкале нет слоёв дополнительного армирования.");
+            return new MosaicBrushSource(path, grid, styles, scale, new MosaicLineProbe(mosaic, transform, gridUnits));
         }
 
-        private static MosaicBrushSource Build(Document doc, string path, MosaicIndex mosaic, MosaicFillGrid grid,
+        public static List<MosaicBrushStyle> CreateStyles(Document doc, string path, MosaicIndex mosaic,
             MosaicRebarScale scale, IEnumerable<MosaicBrushStyle> reserved)
         {
             if (scale == null && mosaic.Palette.Bands.Count < 2)
@@ -66,7 +72,7 @@ namespace FilledRegionBrush.Mosaic
             string data = Path.GetFullPath(path).ToUpperInvariant() + "|" + signature;
             string key;
             using (var sha = SHA256.Create()) key = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(data)));
-            int group = MosaicBrushStyle.FindGroup(doc, key, reserved);
+            const int group = 100;
             var styles = new List<MosaicBrushStyle>();
             if (scale == null)
                 styles.AddRange(mosaic.Palette.Bands.Skip(1).Select(b => new MosaicBrushStyle(key, group, b)));
@@ -83,8 +89,7 @@ namespace FilledRegionBrush.Mosaic
                     }
                 }
             }
-            if (styles.Count == 0) throw new InvalidDataException("В шкале нет слоёв дополнительного армирования.");
-            return new MosaicBrushSource(path, grid, styles, scale);
+            return styles;
         }
     }
 
@@ -125,6 +130,9 @@ namespace FilledRegionBrush.Mosaic
         public static bool IsSavedType(FilledRegionType type)
         { return GroupOf(type.Name) != 0 || !string.IsNullOrEmpty(Owner(type)); }
 
+        public bool MatchesType(FilledRegionType type)
+        { return string.Equals(SavedCaption(type), Caption, StringComparison.OrdinalIgnoreCase); }
+
         public static string SavedCaption(FilledRegionType type)
         { return GroupOf(type.Name) == 0 ? null : type.Name.Substring(type.Name.IndexOf('_') + 1); }
 
@@ -136,35 +144,35 @@ namespace FilledRegionBrush.Mosaic
             return (color.Red << 16) | (color.Green << 8) | color.Blue;
         }
 
-        public static int FindGroup(Document doc, string key, IEnumerable<MosaicBrushStyle> reserved)
+        static string StandardTemplate(int layer)
         {
-            var staged = reserved.FirstOrDefault(style => style.Key == key);
-            if (staged != null) return staged.Group;
-            var types = new FilteredElementCollector(doc).OfClass(typeof(FilledRegionType)).Cast<FilledRegionType>().ToList();
-            int existing = types.Where(t => GroupOf(t.Name) >= 100 && Owner(t) == key).Select(t => GroupOf(t.Name)).DefaultIfEmpty(0).Min();
-            if (existing != 0) return existing;
-            var categories = doc.Settings.Categories.get_Item(BuiltInCategory.OST_Lines).SubCategories.Cast<Category>();
-            return 1 + types.Select(t => GroupOf(t.Name)).Concat(categories.Select(c => GroupOf(c.Name)))
-                .Concat(reserved.Select(s => s.Group)).Concat(new[] { 99 }).Max();
+            switch (layer)
+            {
+                case 2: return "01.Диагональ (45град 3мм) Черный (прозр)";
+                case 3: return "01.Диагональ (135град 3мм) Черный (прозр)";
+                case 4: return "09.Серый (Сплошная) (прозр)";
+                default: return null;
+            }
         }
+
+        static string NormalizeName(string name)
+        { return string.Concat(name.Where(c => !char.IsWhiteSpace(c))).ToLowerInvariant().Replace('ё', 'е'); }
 
         public FilledRegionType EnsureType(Document doc, FilledRegionType template)
         {
-            var type = new FilteredElementCollector(doc).OfClass(typeof(FilledRegionType)).Cast<FilledRegionType>()
-                .FirstOrDefault(t => string.Equals(t.Name, Name, StringComparison.OrdinalIgnoreCase));
-            if (type != null)
-            {
-                if (Owner(type) != Key) throw new InvalidOperationException("Тип «" + Name + "» уже занят другой мозаикой.");
-                return type;
-            }
-            type = (FilledRegionType)template.Duplicate(Name);
-            if (type.ForegroundPatternId == ElementId.InvalidElementId)
+            var types = new FilteredElementCollector(doc).OfClass(typeof(FilledRegionType)).Cast<FilledRegionType>().ToList();
+            var type = types.FirstOrDefault(t => string.Equals(t.Name, Name, StringComparison.OrdinalIgnoreCase));
+            if (type != null) return type;
+            string standard = StandardTemplate(Number);
+            var preferred = standard == null ? null : types.FirstOrDefault(t => NormalizeName(t.Name) == NormalizeName(standard));
+            type = (FilledRegionType)(preferred ?? template).Duplicate(Name);
+            if (preferred == null && type.ForegroundPatternId == ElementId.InvalidElementId)
             {
                 var solid = new FilteredElementCollector(doc).OfClass(typeof(FillPatternElement)).Cast<FillPatternElement>()
                     .FirstOrDefault(p => p.GetFillPattern().IsSolidFill && p.GetFillPattern().Target == FillPatternTarget.Drafting);
                 if (solid != null) type.ForegroundPatternId = solid.Id;
             }
-            type.ForegroundPatternColor = Color();
+            if (preferred == null) type.ForegroundPatternColor = Color();
             var schema = Schema.Lookup(SchemaId);
             if (schema == null)
             {

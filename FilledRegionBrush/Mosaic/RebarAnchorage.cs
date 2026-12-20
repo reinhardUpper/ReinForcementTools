@@ -26,7 +26,14 @@ namespace FilledRegionBrush.Mosaic
                 CultureInfo.InvariantCulture, out value) ? (decimal?)value : null;
         }
 
-        public static double ForDiameter(decimal concreteClass, int diameter)
+        public static int TypeDiameter(string name)
+        {
+            var match = Regex.Match(name ?? "", @"[ФØ⌀]\s*(\d+)(?![\d.,])", RegexOptions.IgnoreCase);
+            int diameter;
+            return match.Success && int.TryParse(match.Groups[1].Value, out diameter) ? diameter : 0;
+        }
+
+        private static decimal BaseLength(decimal concreteClass, int diameter)
         {
             decimal resistance;
             if (!ConcreteResistance.TryGetValue(concreteClass, out resistance))
@@ -35,7 +42,17 @@ namespace FilledRegionBrush.Mosaic
                 throw new InvalidOperationException("Для Ø" + diameter + " не задан коэффициент сцепления с бетоном.");
 
             decimal eta2 = diameter <= 32 ? 1m : .9m;
-            decimal length = 435m * diameter / (2.5m * eta2 * resistance * 4m);
+            return 435m * diameter / (2.5m * eta2 * resistance * 4m);
+        }
+
+        public static double StapleLength(decimal concreteClass, int diameter)
+        {
+            return (double)(50 * Math.Ceiling(1.2m * BaseLength(concreteClass, diameter) / 50));
+        }
+
+        public static double ForDiameter(decimal concreteClass, int diameter)
+        {
+            decimal length = BaseLength(concreteClass, diameter);
             int minimum = Math.Max(200, 15 * diameter);
             length = Math.Max(length, minimum);
             int whole = (int)Math.Round(length, MidpointRounding.AwayFromZero);

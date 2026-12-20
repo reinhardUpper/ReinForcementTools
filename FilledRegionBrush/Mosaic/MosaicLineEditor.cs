@@ -6,22 +6,21 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using Autodesk.Revit.UI;
+using D = System.Drawing;
 using XYZ = Autodesk.Revit.DB.XYZ;
 
 namespace FilledRegionBrush.Mosaic
 {
     internal sealed class MosaicLineEditor : Window
     {
-        private const uint KeepZOrderAndActivation = 0x0004 | 0x0010;
+        internal const uint KeepZOrderAndActivation = 0x0004 | 0x0010;
         private readonly UIView plan;
         private readonly XYZ right;
         private readonly XYZ up;
         private readonly Func<XYZ, XYZ, MosaicLineLabel> calculate;
-        private readonly LineCanvas canvas = new LineCanvas();
+        private readonly LineCanvas canvas = new LineCanvas(true);
+        private readonly MosaicLineMeasurement measurement = new MosaicLineMeasurement();
         private ViewFrame frame;
-        private XYZ start;
-        private XYZ end;
-        private MosaicLineLabel result;
         private bool panning;
         private Point panStart;
         private ViewFrame panFrame;
@@ -74,7 +73,25 @@ namespace FilledRegionBrush.Mosaic
                     Dispatcher.BeginInvoke(new Action(Close));
                 }
             };
-            ShowDialog();
+            using (var monitor = new PlanWindowMonitor(owner, plan, (show, rect) =>
+            {
+                if (!IsVisible) return;
+                if (!show)
+                {
+                    panning = false;
+                    canvas.ReleaseMouseCapture();
+                    Cursor = Cursors.Cross;
+                    Opacity = 0;
+                    return;
+                }
+                var handle = new WindowInteropHelper(this).Handle;
+                if (!SetWindowPos(handle, IntPtr.Zero, rect.Left, rect.Top, rect.Width, rect.Height, KeepZOrderAndActivation))
+                    throw new InvalidOperationException("Не удалось совместить редактор с окном плана.");
+                frame = ReadFrame();
+                Opacity = 1;
+                Redraw(Mouse.GetPosition(canvas));
+            }, StopWithError))
+                ShowDialog();
             if (error != null) throw new InvalidOperationException(error.Message, error);
         }
 
@@ -99,20 +116,9 @@ namespace FilledRegionBrush.Mosaic
             }
             if (panning || e.ChangedButton != MouseButton.Left) return;
             e.Handled = true;
-            if (start == null || end != null)
-            {
-                start = AtScreen(position);
-                end = null;
-                result = null;
-            }
-            else
-            {
-                if ((position - ToScreen(start)).Length < 3) return;
-                var secondPoint = AtScreen(position);
-                try { result = calculate(start, secondPoint); }
-                catch (Exception exception) { StopWithError(exception); return; }
-                end = secondPoint;
-            }
+            if (measurement.Pending && (position - ToScreen(measurement.Start)).Length < 3) return;
+            try { measurement.Pick(AtScreen(position), calculate); }
+            catch (Exception exception) { StopWithError(exception); return; }
             Redraw(position);
         }
 
@@ -194,15 +200,15 @@ namespace FilledRegionBrush.Mosaic
 
         private void Redraw(Point? cursor)
         {
-            canvas.Start = start == null ? (Point?)null : ToScreen(start);
-            canvas.End = end == null ? cursor : ToScreen(end);
-            canvas.Result = result;
+            canvas.Start = measurement.Start == null ? (Point?)null : ToScreen(measurement.Start);
+            canvas.End = measurement.End == null ? cursor : ToScreen(measurement.End);
+            canvas.Result = measurement.Result;
             canvas.InvalidateVisual();
         }
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y,
+        internal static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y,
             int width, int height, uint flags);
 
         private sealed class ViewFrame
@@ -233,7 +239,7 @@ namespace FilledRegionBrush.Mosaic
             }
         }
 
-        private sealed class LineCanvas : FrameworkElement
+        internal sealed class LineCanvas : FrameworkElement
         {
             private const double SwatchSize = 12;
             private const double SwatchGap = 8;
@@ -245,14 +251,20 @@ namespace FilledRegionBrush.Mosaic
             private static readonly Pen Line = MakePen(Blue, 2);
             private static readonly Pen SwatchBorder = MakePen(MakeBrush(110, 27, 46, 70), 1);
             private static readonly Typeface LabelFont = new Typeface("Segoe UI Semibold");
+            private readonly bool interactive;
             public Point? Start, End;
             public MosaicLineLabel Result;
+            public Rect? Obstruction;
+
+            public LineCanvas(bool interactive) { this.interactive = interactive; }
 
             protected override void OnRender(DrawingContext drawing)
             {
                 var bounds = new Rect(RenderSize);
-                drawing.PushClip(new RectangleGeometry(bounds));
-                drawing.DrawRectangle(HitSurface, null, bounds);
+                var clip = new RectangleGeometry(bounds);
+                drawing.PushClip(Obstruction.HasValue
+                    ? (Geometry)new CombinedGeometry(GeometryCombineMode.Exclude, clip, new RectangleGeometry(Obstruction.Value)) : clip);
+                if (interactive) drawing.DrawRectangle(HitSurface, null, bounds);
                 if (Start.HasValue)
                 {
                     var first = Start.Value;
@@ -267,9 +279,12 @@ namespace FilledRegionBrush.Mosaic
                     drawing.DrawEllipse(Blue, Halo, first, 4, 4);
                     drawing.DrawEllipse(Blue, null, first, 4, 4);
                 }
-                string hint = Start == null ? "Укажите начало отрезка" : Result == null
-                    ? "Укажите конец отрезка" : "Щёлкните, чтобы начать новый отрезок";
-                DrawBadge(drawing, MakeLabel(hint + "   ·   Esc — выход", 12), 12, 12);
+                if (interactive)
+                {
+                    string hint = Start == null ? "Укажите начало отрезка" : Result == null
+                        ? "Укажите конец отрезка" : "Щёлкните, чтобы начать новый отрезок";
+                    DrawBadge(drawing, MakeLabel(hint + "   ·   Esc — выход", 12), 12, 12);
+                }
                 drawing.Pop();
             }
 
@@ -286,6 +301,12 @@ namespace FilledRegionBrush.Mosaic
                 var center = middle + normal * gap;
                 double x = Math.Max(4, Math.Min(center.X - labelSize.Width * 0.5, ActualWidth - labelSize.Width - 4));
                 double y = Math.Max(4, Math.Min(center.Y - labelSize.Height * 0.5, ActualHeight - labelSize.Height - 4));
+                if (Obstruction.HasValue && Obstruction.Value.IntersectsWith(new Rect(new Point(x, y), labelSize)))
+                {
+                    Rect blocked = Obstruction.Value;
+                    if (blocked.Right + labelSize.Width + 8 <= ActualWidth) x = blocked.Right + 4;
+                    else if (blocked.Bottom + labelSize.Height + 8 <= ActualHeight) y = blocked.Bottom + 4;
+                }
                 DrawBadge(drawing, text, x, y, Result.Rgb);
             }
 
@@ -327,5 +348,58 @@ namespace FilledRegionBrush.Mosaic
                 return pen;
             }
         }
+    }
+
+    internal sealed class MosaicLineOverlay : IDisposable
+    {
+        private const uint ShowWindow = 0x0040;
+        private const uint HideWithoutMoving = 0x0080 | 0x0002 | 0x0001;
+        private readonly MosaicLineEditor.LineCanvas canvas = new MosaicLineEditor.LineCanvas(false) { IsHitTestVisible = false };
+        private readonly HwndSource source;
+        private D.Rectangle bounds;
+        private bool visible;
+
+        public MosaicLineOverlay(IntPtr owner, D.Rectangle frame)
+        {
+            var parameters = new HwndSourceParameters("Среднее по линии", frame.Width, frame.Height)
+            {
+                ParentWindow = owner,
+                WindowStyle = unchecked((int)0x80000000), // WS_POPUP
+                ExtendedWindowStyle = 0x08000000 | 0x0080 | 0x0020, // NOACTIVATE, TOOLWINDOW, TRANSPARENT
+                UsesPerPixelOpacity = true,
+                PositionX = frame.Left,
+                PositionY = frame.Top
+            };
+            source = new HwndSource(parameters) { RootVisual = canvas };
+        }
+
+        public void Draw(D.Rectangle frame, D.Rectangle sidebar, D.PointF start, D.PointF? end, MosaicLineLabel result)
+        {
+            if (!visible || frame != bounds)
+            {
+                if (!MosaicLineEditor.SetWindowPos(source.Handle, IntPtr.Zero, frame.Left, frame.Top, frame.Width, frame.Height,
+                    MosaicLineEditor.KeepZOrderAndActivation | ShowWindow))
+                    throw new InvalidOperationException("Не удалось показать линию на плане.");
+                bounds = frame;
+                visible = true;
+            }
+            var toDip = source.CompositionTarget.TransformFromDevice;
+            canvas.Start = toDip.Transform(new Point(start.X, start.Y));
+            canvas.End = end.HasValue ? toDip.Transform(new Point(end.Value.X, end.Value.Y)) : (Point?)null;
+            canvas.Result = result;
+            canvas.Obstruction = new Rect(toDip.Transform(new Point(sidebar.Left, sidebar.Top)),
+                toDip.Transform(new Point(sidebar.Right, sidebar.Bottom)));
+            canvas.InvalidateVisual();
+        }
+
+        public void Hide()
+        {
+            if (!visible) return;
+            MosaicLineEditor.SetWindowPos(source.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                MosaicLineEditor.KeepZOrderAndActivation | HideWithoutMoving);
+            visible = false;
+        }
+
+        public void Dispose() { source.Dispose(); }
     }
 }

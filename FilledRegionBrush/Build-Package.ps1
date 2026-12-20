@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [ValidateSet('2019', '2021')]
@@ -61,7 +61,13 @@ $instructions = Get-Content -LiteralPath (Join-Path $projectDir 'deploy\README.t
 $instructions.Replace('2019', $RevitVersion) | Set-Content -LiteralPath (Join-Path $stagingDir 'README.txt') -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $stagingDir 'RevitVersion.txt') -Value $RevitVersion -Encoding Ascii
 
-$archive = Join-Path $destinationDir "FilledRegionBrush-Revit$RevitVersion.zip"
+$releaseDate = Get-Date -Format 'dd.MM'
+$branch = git -C $projectDir rev-parse --abbrev-ref HEAD
+if ($LASTEXITCODE -ne 0 -or !$branch) { throw 'Не удалось определить ветку сборки.' }
+Add-Content -LiteralPath (Join-Path $stagingDir 'README.txt') -Value "Ветка: $branch. Revit $RevitVersion." -Encoding UTF8
+$releaseDir = Join-Path $destinationDir "Revit$RevitVersion"
+New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+$archive = Join-Path $releaseDir "КЖ1_$releaseDate.zip"
 $packageFiles = @('FilledRegionBrush.dll') + $filterDlls + @('Install.cmd', 'Install-Brush.ps1', 'README.txt', 'RevitVersion.txt')
 Compress-Archive -LiteralPath @($packageFiles | ForEach-Object { Join-Path $stagingDir $_ }) -DestinationPath $archive -Force
 Write-Host "Готовый архив: $archive"

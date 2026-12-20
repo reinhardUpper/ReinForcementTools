@@ -76,34 +76,45 @@ namespace FilledRegionBrush.Mosaic
         public static MosaicFillGrid Resample(MosaicIndex mosaic, Func<DxfPoint, DxfPoint> project,
             IReadOnlyList<MosaicPalette.Band> bands)
         {
-            var faces = mosaic.Faces.Select(face => new RasterFace(face, face.Vertices.Select(project).ToArray())).ToArray();
-            if (faces.Length == 0 || faces.Count(face => Math.Abs(face.Right - face.Left - CellSize) <= GridTolerance &&
-                Math.Abs(face.Top - face.Bottom - CellSize) <= GridTolerance) * 2 < faces.Length)
-                return null;
-            var origin = new DxfPoint(faces.Min(face => face.Left), faces.Min(face => face.Bottom));
+            if (mosaic.Faces.Count == 0 || bands.Count == 0) return null;
+            var centers = new List<ProjectedFace>();
+            var regular = new List<ProjectedFace>();
+            foreach (var face in mosaic.Faces)
+            {
+                var corners = face.Vertices.Select(project).ToArray();
+                var center = new ProjectedFace(corners.Average(p => p.X), corners.Average(p => p.Y), face);
+                centers.Add(center);
+                if (corners.Length == 4 && corners.All(p =>
+                    Math.Abs(Math.Abs(p.X - center.X) - CellSize / 2) <= GridTolerance &&
+                    Math.Abs(Math.Abs(p.Y - center.Y) - CellSize / 2) <= GridTolerance))
+                    regular.Add(center);
+            }
+            if (regular.Count * 2 < centers.Count) return null;
+
+            // Edge elements can be narrower or wider. Align to the prevalent 300 mm lattice.
+            var origin = new DxfPoint(GridStart(regular.Select(p => p.X), centers.Min(p => p.X)),
+                GridStart(regular.Select(p => p.Y), centers.Min(p => p.Y)));
             var cells = new Dictionary<Point, Cell>();
-            foreach (var face in faces)
+            foreach (var center in centers)
             {
                 decimal value;
-                if (!DxfText.TryParseDecimal(face.Face.Value, out value)) continue;
-                int left = (int)Math.Floor((face.Left - origin.X) / CellSize + ProjectionTolerance);
-                int right = (int)Math.Ceiling((face.Right - origin.X) / CellSize - ProjectionTolerance);
-                int bottom = (int)Math.Floor((face.Bottom - origin.Y) / CellSize + ProjectionTolerance);
-                int top = (int)Math.Ceiling((face.Top - origin.Y) / CellSize - ProjectionTolerance);
-                var band = BandAt(bands, value);
-                for (int x = left; x < right; x++)
-                for (int y = bottom; y < top; y++)
-                {
-                    var address = new Point(x, y);
-                    Cell current;
-                    if (cells.TryGetValue(address, out current) && current.Intensity >= value) continue;
-                    if (!face.IsRectangle && !OverlapsCell(face.Corners, origin.X + x * CellSize, origin.Y + y * CellSize)) continue;
-                    // Keep the highest intersecting intensity so rasterization preserves local peaks.
-                    cells[address] = new Cell(value, band);
-                    if (cells.Count > MaxBrushCells) throw new InvalidOperationException("В сетке мозаики больше 250 000 клеток.");
-                }
+                if (!DxfText.TryParseDecimal(center.Face.Value, out value)) continue;
+                var address = new Point((int)Math.Floor((center.X - origin.X) / CellSize),
+                    (int)Math.Floor((center.Y - origin.Y) / CellSize));
+                if (cells.ContainsKey(address))
+                    throw new InvalidOperationException("Два КЭ с подписями попали в одну ячейку 300 мм. Проверьте сетку DXF.");
+                cells.Add(address, new Cell(value, BandAt(bands, value)));
+                if (cells.Count > MaxBrushCells) throw new InvalidOperationException("В сетке мозаики больше 250 000 клеток.");
             }
             return cells.Count == 0 ? null : new MosaicFillGrid(origin, cells, bands, true);
+        }
+
+        private static double GridStart(IEnumerable<double> centers, double minimum)
+        {
+            double reference = centers.First();
+            var offsets = centers.Select(c => Math.IEEERemainder(c - reference, CellSize)).OrderBy(d => d).ToArray();
+            double origin = reference + offsets[offsets.Length / 2] - CellSize / 2;
+            return origin + Math.Floor((minimum - origin) / CellSize) * CellSize;
         }
 
         private static MosaicPalette.Band BandAt(IReadOnlyList<MosaicPalette.Band> bands, decimal value)
@@ -113,54 +124,23 @@ namespace FilledRegionBrush.Mosaic
             return bands[0];
         }
 
-        private static bool OverlapsCell(DxfPoint[] corners, double left, double bottom)
-        {
-            var clipped = Clip(corners, true, left, 1);
-            clipped = Clip(clipped, true, left + CellSize, -1);
-            clipped = Clip(clipped, false, bottom, 1);
-            clipped = Clip(clipped, false, bottom + CellSize, -1);
-            double area = 0;
-            for (int i = 0; i < clipped.Count; i++)
-            {
-                var a = clipped[i];
-                var b = clipped[(i + 1) % clipped.Count];
-                area += (a.X - left) * (b.Y - bottom) - (a.Y - bottom) * (b.X - left);
-            }
-            return Math.Abs(area) > 1e-8 * CellSize * CellSize;
-        }
-
-        private static List<DxfPoint> Clip(IReadOnlyList<DxfPoint> polygon, bool byX, double limit, int direction)
-        {
-            var result = new List<DxfPoint>();
-            if (polygon.Count == 0) return result;
-            var previous = polygon[polygon.Count - 1];
-            double previousDistance = ((byX ? previous.X : previous.Y) - limit) * direction;
-            foreach (var point in polygon)
-            {
-                double distance = ((byX ? point.X : point.Y) - limit) * direction;
-                if ((distance >= 0) != (previousDistance >= 0))
-                {
-                    double t = previousDistance / (previousDistance - distance);
-                    result.Add(new DxfPoint(previous.X + t * (point.X - previous.X), previous.Y + t * (point.Y - previous.Y)));
-                }
-                if (distance >= 0) result.Add(point);
-                previous = point;
-                previousDistance = distance;
-            }
-            return result;
-        }
-
         public FillSelection Select(DxfPoint point, bool vertical)
         {
-            var result = new FillSelection();
-            var address = new Point((int)Math.Floor((point.X - Origin.X) / CellSize),
+            Point address;
+            MosaicPalette.Band band;
+            if (!TryGetBand(point, out address, out band)) return new FillSelection();
+            if (band == null || band.Number == 1) return new FillSelection { Found = true, ClickedBand = band };
+            return SelectComponent(address, band, vertical);
+        }
+
+        public bool TryGetBand(DxfPoint point, out Point address, out MosaicPalette.Band band)
+        {
+            address = new Point((int)Math.Floor((point.X - Origin.X) / CellSize),
                 (int)Math.Floor((point.Y - Origin.Y) / CellSize));
             Cell clicked;
-            if (!cells.TryGetValue(address, out clicked)) return result;
-            result.Found = true;
-            result.ClickedBand = clicked.Band;
-            if (clicked.Band == null || clicked.Band.Number == 1) return result;
-            return SelectComponent(address, clicked.Band, vertical);
+            bool found = cells.TryGetValue(address, out clicked);
+            band = found ? clicked.Band : null;
+            return found;
         }
 
         public bool Intersects(double left, double right, double bottom, double top)
@@ -274,7 +254,10 @@ namespace FilledRegionBrush.Mosaic
         { return ProjectRuns(selected.Runs, selected.Vertical, stepX, stepY); }
 
         public static HashSet<Point> ProjectCells(IEnumerable<Point> source, double stepX, double stepY)
-        { return ProjectRuns(ReadRuns(source, true), true, stepX, stepY); }
+        {
+            bool vertical = Math.Abs(stepY - CellSize) < ProjectionTolerance;
+            return ProjectRuns(ReadRuns(source, vertical), vertical, stepX, stepY);
+        }
 
         public static HashSet<Point> ProjectSimplifiedCells(FillSelection selected, HashSet<Point> contour, double stepX, double stepY)
         {
@@ -307,18 +290,20 @@ namespace FilledRegionBrush.Mosaic
         {
             var result = new HashSet<Point>();
             double crossStep = vertical ? stepX : stepY, alongStep = vertical ? stepY : stepX;
-            int minimumWidth = CoverageEnd(AverageCellCount, crossStep);
             foreach (var run in runs)
             {
-                int first = CoverageStart(run.First, crossStep), end = CoverageEnd(run.Last + 1, crossStep);
-                if (run.PreferredCenter.HasValue && end - first <= minimumWidth)
+                // Round the physical width once. Rounding both absolute ends can add a full bar pitch.
+                int count = run.Last - run.First + 1;
+                int width = CoverageEnd(run.PreferredCenter.HasValue ? Math.Max(count, AverageCellCount) : count, crossStep);
+                double center = run.PreferredCenter ?? (run.First + run.Last + 1.0) / 2;
+                int first = (int)Math.Floor(center * CellSize / crossStep - width / 2.0 + 0.5 + ProjectionTolerance);
+                if (run.PreferredCenter.HasValue)
                 {
-                    // Round the width once, then place it so the original qualifying cells are covered.
-                    double preferredStart = run.PreferredCenter.Value * CellSize / crossStep - minimumWidth / 2.0;
-                    int start = (int)Math.Floor(preferredStart + 0.5 + ProjectionTolerance);
-                    first = Math.Max(end - minimumWidth, Math.Min(first, start));
-                    end = first + minimumWidth;
+                    int lower = CoverageEnd(run.Last + 1, crossStep) - width;
+                    int upper = CoverageStart(run.First, crossStep);
+                    if (lower <= upper) first = Math.Max(lower, Math.Min(upper, first));
                 }
+                int end = first + width;
                 int bottom = CoverageStart(run.Row, alongStep), top = CoverageEnd(run.Row + 1, alongStep);
                 for (int row = bottom; row < top; row++) for (int column = first; column < end; column++)
                 {
@@ -361,25 +346,6 @@ namespace FilledRegionBrush.Mosaic
             public readonly double X, Y;
             public readonly Face Face;
             public ProjectedFace(double x, double y, Face face) { X = x; Y = y; Face = face; }
-        }
-
-        private sealed class RasterFace
-        {
-            public readonly Face Face;
-            public readonly DxfPoint[] Corners;
-            public readonly double Left, Right, Bottom, Top;
-            public readonly bool IsRectangle;
-
-            public RasterFace(Face face, DxfPoint[] corners)
-            {
-                Face = face; Corners = corners;
-                Left = corners.Min(p => p.X); Right = corners.Max(p => p.X);
-                Bottom = corners.Min(p => p.Y); Top = corners.Max(p => p.Y);
-                const double tolerance = 1e-8;
-                IsRectangle = corners.Length == 4 && corners.All(p =>
-                    (Math.Abs(p.X - Left) < tolerance || Math.Abs(p.X - Right) < tolerance) &&
-                    (Math.Abs(p.Y - Bottom) < tolerance || Math.Abs(p.Y - Top) < tolerance));
-            }
         }
 
         private sealed class Cell

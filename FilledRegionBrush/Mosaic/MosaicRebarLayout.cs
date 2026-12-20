@@ -30,6 +30,9 @@ namespace FilledRegionBrush.Mosaic
         public readonly List<Layer> Layers = new List<Layer>();
         public readonly HashSet<Point> AboveScale = new HashSet<Point>();
 
+        public Layer LayerAt(Point seed, int number)
+        { return Layers.FirstOrDefault(layer => layer.Number == number && layer.Selection.Component.Contains(seed)); }
+
         public static MosaicRebarLayout Calculate(MosaicFillGrid grid, MosaicRebarScale scale, bool vertical,
             double stepX, double stepY)
         {

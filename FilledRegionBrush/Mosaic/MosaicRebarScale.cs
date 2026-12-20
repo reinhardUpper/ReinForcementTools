@@ -44,7 +44,8 @@ namespace FilledRegionBrush.Mosaic
         public readonly int PitchMm;
         public readonly IReadOnlyList<Interval> Intervals;
         public readonly IReadOnlyList<Interval> WorkingIntervals;
-        public readonly IReadOnlyList<MosaicPalette.Band> Bands;
+        public readonly MosaicPalette Palette;
+        public IReadOnlyList<MosaicPalette.Band> Bands { get { return Palette.Bands; } }
         public readonly string Identity;
 
         private MosaicRebarScale(string path, Interval[] intervals)
@@ -70,7 +71,7 @@ namespace FilledRegionBrush.Mosaic
             if (working[working.Length - 1].Diameters.Length != 0)
                 working = working.Concat(new[] { new Interval(working.Last().To, decimal.MaxValue, "") { Rgb = 0xff7f7f } }).ToArray();
             WorkingIntervals = working;
-            Bands = working.Select((item, i) => new MosaicPalette.Band(i + 1, item.From, item.To, item.Rgb)).ToArray();
+            Palette = new MosaicPalette(working.Select((item, i) => new MosaicPalette.Band(i + 1, item.From, item.To, item.Rgb)).ToArray());
             Identity = string.Join(";", intervals.Select(item => string.Join(":", item.From.ToString(CultureInfo.InvariantCulture),
                 item.To.ToString(CultureInfo.InvariantCulture), item.Caption, item.Rgb.ToString(CultureInfo.InvariantCulture))));
         }

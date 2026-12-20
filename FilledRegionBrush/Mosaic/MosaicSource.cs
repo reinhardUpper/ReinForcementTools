@@ -41,49 +41,64 @@ namespace FilledRegionBrush.Mosaic
             var known = change ? null : ResolveFile(import, remembered, chosenFile);
             if (known != null) return known;
             string linkedPath = LinkedPath(import);
-            string path = PickDxfPath(remembered?.Path ?? linkedPath ?? pathHint);
+            string path = PickDxfPath(linkedPath ?? remembered?.Path ?? pathHint);
             return path == null ? null : new MosaicSource(import, path, linkedPath ?? TypeName(import));
         }
 
-        public static MosaicSource KnownOnView(UIDocument uiDoc, ViewPlan view)
+        public static MosaicSource KnownOnView(UIDocument uiDoc, ViewPlan view, out string unavailableLink)
         {
             var remembered = ReadBinding(view);
             var import = FindImport(uiDoc, view, remembered, false);
-            return import == null ? null : ResolveFile(import, remembered, null);
+            var source = import == null ? null : ResolveFile(import, remembered, null);
+            unavailableLink = source == null && import != null && import.IsLinked
+                ? LinkedPath(import) ?? TypeName(import) : null;
+            return source;
         }
 
         private static ImportInstance FindImport(UIDocument uiDoc, ViewPlan view, Binding remembered, bool change)
         {
-            var import = change ? null : GetRememberedImport(view, remembered);
-            if (import == null)
+            using (var collector = new FilteredElementCollector(view.Document, view.Id))
             {
-                using (var collector = new FilteredElementCollector(view.Document, view.Id))
-                {
-                    var placed = collector.OfClass(typeof(ImportInstance)).Cast<ImportInstance>()
-                        .Where(i => IsOnPlan(i, view))
-                        .Select(i => new { Import = i, Name = LinkedPath(i) ?? TypeName(i) }).ToList();
-                    var dxfImports = placed.Where(i => IsDxf(i.Name)).Take(2).ToList();
-                    if (dxfImports.Count == 1) import = dxfImports[0].Import;
-                    else if (placed.Count == 1 && !Path.HasExtension(placed[0].Name)) import = placed[0].Import;
-                }
+                var placed = collector.OfClass(typeof(ImportInstance)).Cast<ImportInstance>()
+                    .Where(i => IsOnPlan(i, view)).ToList();
+                var dxf = placed.Where(i => IsDxf(LinkedPath(i)) || IsDxf(TypeName(i)) ||
+                    IsDxf(i.Category?.Name)).ToList();
+                var links = dxf.Where(i => i.IsLinked).ToList();
+                var candidates = links.Count > 0 ? links : dxf;
+                if (candidates.Count == 1) return candidates[0];
+                if (candidates.Count == 0 && placed.Count == 1 && !Path.HasExtension(TypeName(placed[0])))
+                    return placed[0];
+                if (change) return null;
+
+                var ids = uiDoc.Selection.GetElementIds();
+                var selected = candidates.Where(i => ids.Contains(i.Id)).ToList();
+                if (selected.Count == 1) return selected[0];
+                return remembered == null ? null : candidates.FirstOrDefault(i => i.UniqueId == remembered.ImportId);
             }
-            if (import == null && !change)
+        }
+
+        private static bool ReadableDxf(string path)
+        {
+            if (!IsDxf(path) || !File.Exists(path)) return false;
+            try
             {
-                var selected = uiDoc.Selection.GetElementIds().Select(id => view.Document.GetElement(id))
-                    .OfType<ImportInstance>().Where(i => IsOnPlan(i, view)).Take(2).ToList();
-                if (selected.Count == 1) import = selected[0];
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    return file.Length > 0;
             }
-            return import;
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            { return false; }
         }
 
         private static MosaicSource ResolveFile(ImportInstance import, Binding remembered, string chosenFile)
         {
             string linkedPath = LinkedPath(import);
             string identity = linkedPath ?? TypeName(import);
-            if (IsDxf(chosenFile) && File.Exists(chosenFile)) return new MosaicSource(import, chosenFile, identity);
-            if (remembered != null && remembered.Matches(import, identity) && File.Exists(remembered.Path))
+            if (ReadableDxf(chosenFile)) return new MosaicSource(import, chosenFile, identity);
+            if (import.IsLinked)
+                return ReadableDxf(linkedPath) ? new MosaicSource(import, linkedPath, identity) : null;
+            if (remembered != null && remembered.Matches(import, identity) && ReadableDxf(remembered.Path))
                 return new MosaicSource(import, remembered.Path, identity);
-            return IsDxf(linkedPath) && File.Exists(linkedPath) ? new MosaicSource(import, linkedPath, identity) : null;
+            return null;
         }
 
         public void Remember(ViewPlan view)
@@ -147,19 +162,18 @@ namespace FilledRegionBrush.Mosaic
             }
         }
 
-        private static ImportInstance GetRememberedImport(ViewPlan view, Binding binding)
-        {
-            if (binding == null) return null;
-            ImportInstance import;
-            try { import = view.Document.GetElement(binding.ImportId) as ImportInstance; }
-            catch (Autodesk.Revit.Exceptions.ArgumentException) { return null; }
-            return import != null && IsOnPlan(import, view) ? import : null;
-        }
-
         private static bool IsOnPlan(ImportInstance import, ViewPlan view)
         {
-            return (!import.ViewSpecific || import.OwnerViewId.Equals(view.Id)) && !import.IsHidden(view)
-                && (import.Category == null || !view.GetCategoryHidden(import.Category.Id));
+            if (view.AreImportCategoriesHidden || import.IsHidden(view)) return false;
+            if (import.ViewSpecific && !import.OwnerViewId.Equals(view.Id) &&
+                !import.OwnerViewId.Equals(view.GetPrimaryViewId())) return false;
+            if (view.IsTemporaryHideIsolateActive() &&
+                !view.IsElementVisibleInTemporaryViewMode(TemporaryViewMode.TemporaryHideIsolate, import.Id)) return false;
+            var category = import.Category;
+            if (category == null) return true;
+            if (view.GetCategoryHidden(category.Id)) return false;
+            var layers = category.SubCategories;
+            return layers.Size == 0 || layers.Cast<Category>().Any(layer => !view.GetCategoryHidden(layer.Id));
         }
 
         private static string TypeName(ImportInstance import)
@@ -169,12 +183,25 @@ namespace FilledRegionBrush.Mosaic
         {
             if (!import.IsLinked) return null;
             var type = import.Document.GetElement(import.GetTypeId());
-            if (type == null || !type.IsExternalFileReference()) return null;
+            if (type == null) return null;
             try
             {
-                using (var reference = type.GetExternalFileReference())
-                using (var path = reference?.GetAbsolutePath())
-                    return path == null ? null : ModelPathUtils.ConvertModelPathToUserVisiblePath(path);
+                using (var reference = ExternalFileUtils.GetExternalFileReference(import.Document, type.Id))
+                {
+                    using (var path = reference?.GetAbsolutePath())
+                    {
+                        string absolute = path == null ? null : ModelPathUtils.ConvertModelPathToUserVisiblePath(path);
+                        if (!string.IsNullOrEmpty(absolute)) return absolute;
+                    }
+                    using (var path = reference?.GetPath())
+                    {
+                        if (path == null) return null;
+                        string saved = ModelPathUtils.ConvertModelPathToUserVisiblePath(path);
+                        if (Path.IsPathRooted(saved)) return saved;
+                        string folder = Path.GetDirectoryName(import.Document.PathName);
+                        return string.IsNullOrEmpty(folder) ? null : Path.GetFullPath(Path.Combine(folder, saved));
+                    }
+                }
             }
             catch (Autodesk.Revit.Exceptions.ArgumentException) { return null; }
             catch (Autodesk.Revit.Exceptions.InvalidOperationException) { return null; }
@@ -305,6 +332,7 @@ namespace FilledRegionBrush.Mosaic
         public int Unmatched { get; private set; }
         public int Ambiguous { get; private set; }
         public MosaicPalette Palette { get; private set; }
+        public MosaicPalette LinePalette { get; private set; }
 
         public static MosaicIndex Load(string path)
         { return Load(path, false); }
@@ -351,6 +379,7 @@ namespace FilledRegionBrush.Mosaic
             }
             Flush(index, values, ids, palette, type, groups);
             index.Palette = palette.Build(includeHiddenPalette);
+            index.LinePalette = includeHiddenPalette ? palette.Build() : index.Palette;
             index.ValueCount = values.Count;
             index.PairValues(values);
             if (ids.Count == index.Faces.Count)
